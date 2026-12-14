@@ -1,0 +1,9 @@
+{
+  "type": "plugin",
+  "domain": "musicbrainz_original_titles",
+  "stage": "experimental",
+  "name": "MusicBrainz Original Titles",
+  "codeowners": ["@Leto50"],
+  "description": "Display Japanese artist, album and track names from MusicBrainz in an imported Apple Music library.",
+  "depends_on": "musicbrainz"
+}

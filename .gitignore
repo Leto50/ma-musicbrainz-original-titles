@@ -1,0 +1,11 @@
+# Only the plugin and its public documentation and tests belong in this repository.
+/*
+!/.gitignore
+!/README.md
+!/musicbrainz_original_titles/
+!/tests/
+__pycache__/
+*.py[cod]
+*.db*
+.env*
+settings.json*
