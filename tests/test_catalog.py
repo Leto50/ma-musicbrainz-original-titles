@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 from music_assistant.helpers.api import APICommandHandler
 from music_assistant.providers.musicbrainz_original_titles.catalog import (
     LIST,
-    AlbumDisplay,
+    CatalogDisplay,
     catalog_title,
     official_editions,
 )
@@ -92,7 +92,7 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
                 }
             )
         )
-        self.view = AlbumDisplay(self.mass, self.client, Mock())
+        self.view = CatalogDisplay(self.mass, self.client, Mock())
         self.view.install()
         self.command = self.mass.command_handlers[LIST]
         self.addCleanup(self.view.uninstall)

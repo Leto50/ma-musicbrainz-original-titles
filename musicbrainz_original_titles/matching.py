@@ -86,14 +86,16 @@ def album_title(
     return title
 
 
+def duration_matches(duration: int, length_ms: int | None) -> bool:
+    return bool(
+        duration and length_ms and abs(length_ms - duration * 1000) <= MAX_DURATION_DIFFERENCE_MS
+    )
+
+
 def matching_recordings(
     duration: int, recordings: Iterable[MusicBrainzRecording]
 ) -> dict[str, str]:
-    return {
-        r.id: r.title.strip()
-        for r in recordings
-        if r.length and abs(r.length - duration * 1000) <= MAX_DURATION_DIFFERENCE_MS
-    }
+    return {r.id: r.title.strip() for r in recordings if duration_matches(duration, r.length)}
 
 
 def recording_at_position(

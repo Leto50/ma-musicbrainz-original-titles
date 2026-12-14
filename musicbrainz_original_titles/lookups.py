@@ -20,6 +20,15 @@ type Release = dict[str, Any]
 LOOKUP_ERRORS = (ClientError, MusicAssistantError, TimeoutError, ValueError)
 
 
+def apple_item(item: Any, kind: type[Album] | type[Track]) -> bool:
+    return (
+        isinstance(item, kind)
+        and item.provider != "library"
+        and item.item_id.isdecimal()
+        and {m.provider_domain for m in item.provider_mappings} == {"apple_music"}
+    )
+
+
 def one_id(item: Item, kind: ExternalID) -> str | None:
     values = {normalize_external_id(k, v) for k, v in item.external_ids if k == kind}
     return values.pop() if len(values) == 1 else None

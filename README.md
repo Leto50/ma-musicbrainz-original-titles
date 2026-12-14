@@ -1,6 +1,6 @@
 # MusicBrainz Original Titles
 
-An experimental Music Assistant plugin for listeners whose Apple Music storefront supplies romanized or translated names for Japanese music. It uses MusicBrainz to recover original artist, album, single and track names in the imported library and in the **All albums** section of artist pages. Apple Music continues to handle playback.
+An experimental Music Assistant plugin for listeners whose Apple Music storefront supplies romanized or translated names for Japanese music. It uses MusicBrainz to recover original artist, album, single and track names in the imported library, on artist and album pages, and in track details. Apple Music continues to handle playback.
 
 For example, the artist **Phantom Siita** appears as **ファントムシータ**, the album **Girlhood Memories** as **少女の日の思い出**, and the single **The Mermaid's Song** as **にんぎょひめのうた**. The plugin keeps official Latin names such as Ado.
 
@@ -32,15 +32,19 @@ services:
 
 Recreate that service with `docker compose up -d musicassistant`. In Music Assistant's provider settings, enable MusicBrainz and add **MusicBrainz Original Titles**. The first pass runs in the background. Look for `Display scan finished` in the logs. Further passes run after library syncs and relevant library changes. Large libraries can take time on a cold cache.
 
-## All albums
+## All albums and catalog tracks
 
 Music Assistant fetches the complete discography from the streaming provider, including albums already in the library. The plugin localizes copies of those results and the corresponding album detail responses. Opening an artist does not import the discography or rewrite the Apple Music cache. Album IDs, versions, credits, playback URIs and list order stay intact.
 
 The plugin first reuses Japanese library titles for matching Apple album IDs. For other releases it looks up barcodes in batches, checks official editions against their release group and artist credits, and can resolve a missing or ambiguous barcode through an exact Apple album link stored by MusicBrainz. When several Japanese titles conflict, the Apple title stays visible.
 
+Music Assistant can mix saved tracks and Apple Music tracks on the same album page. The plugin formats the Apple rows after this merge. It also covers artist tracks, top tracks and track details. It matches ISRCs in batches and requires a unique recording within six seconds of the track duration. An existing recording ID must agree. For a Japanese ISRC absent from the search index, the plugin can check up to eight linked Apple editions per request. This fallback requires one official edition, the same disc and track position, a matching duration and no ISRC on the MusicBrainz recording.
+
+Artist names come from exact Apple artist IDs in the library or a single MusicBrainz credit for a solo recording. This keeps the album artist from appearing as a guest under a second spelling. The plugin leaves separate guest credits in place. It keeps official Latin titles such as **HANAGATAMI**.
+
 The first request can take several seconds if MusicBrainz is busy. After a 13-second lookup budget, unresolved entries keep their provider names. Music Assistant caches the MusicBrainz responses.
 
-Music Assistant 2.10.16 has no public plugin hook for formatting these results. The plugin wraps the existing artist album list and album detail commands in memory and restores the original handlers on unload. The original access checks remain in place. Recheck compatibility after server upgrades.
+Music Assistant 2.10.16 has no public plugin hook for formatting these results. The plugin wraps the existing album and track list and detail commands in memory and restores the original handlers on unload. The original access checks remain in place. Recheck compatibility after server upgrades.
 
 ## How library names are selected
 

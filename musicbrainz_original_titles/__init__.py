@@ -16,7 +16,7 @@ from music_assistant_models.enums import EventType, ExternalID
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import Album, Artist, Track
 
-from .catalog import AlbumDisplay
+from .catalog import CatalogDisplay
 from .lookups import LOOKUP_ERRORS, Item, apple_relations, lookup_releases, one_id
 from .matching import (
     album_title,
@@ -60,12 +60,12 @@ class MusicBrainzOriginalTitles(PluginProvider):
     _unsubscribe: Callable[[], None] | None = None
     _task: asyncio.Task[None] | None = None
     _requested = False
-    _catalog: AlbumDisplay | None = None
+    _catalog: CatalogDisplay | None = None
 
     async def loaded_in_mass(self) -> None:
         # Use the same client, MusicBrainz cache and throttle as the built-in provider.
         self.client = MusicBrainzAPIClient(self.mass)
-        self._catalog = AlbumDisplay(self.mass, self.client, self.logger)
+        self._catalog = CatalogDisplay(self.mass, self.client, self.logger)
         self._catalog.install()
         self._unsubscribe = self.mass.subscribe(
             self._schedule,

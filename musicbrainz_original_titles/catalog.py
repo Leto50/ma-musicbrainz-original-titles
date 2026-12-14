@@ -1,4 +1,4 @@
-"""Display copies for the Apple Music discography and album detail commands."""
+"""Display copies for Apple Music album and track commands."""
 
 from __future__ import annotations
 
@@ -13,8 +13,9 @@ from music_assistant.helpers.external_ids import is_valid_barcode
 from music_assistant_models.enums import ExternalID
 from music_assistant_models.media_items import Album, UniqueList
 
-from .lookups import LOOKUP_ERRORS, Release, apple_relations, lookup_releases, one_id
+from .lookups import LOOKUP_ERRORS, Release, apple_item, apple_relations, lookup_releases, one_id
 from .matching import album_title, has_cjk, japanese_name
+from .tracks import display_tracks
 
 if TYPE_CHECKING:
     import logging
@@ -25,15 +26,12 @@ if TYPE_CHECKING:
 
 LIST = "music/artists/artist_albums"
 DETAIL = ("music/albums/get_album", "music/albums/get")
-
-
-def apple_album(item: Any) -> bool:
-    return (
-        isinstance(item, Album)
-        and item.provider != "library"
-        and item.item_id.isdecimal()
-        and {m.provider_domain for m in item.provider_mappings} == {"apple_music"}
-    )
+TRACK_LISTS = (
+    "music/albums/album_tracks",
+    "music/artists/artist_tracks",
+    "music/artists/top_tracks",
+)
+TRACK_DETAILS = ("music/tracks/get_track", "music/tracks/get")
 
 
 def official_editions(hits: list[Release]) -> list[Release]:
@@ -78,8 +76,8 @@ def catalog_title(album: Album, editions: list[Release], japanese_artist: bool) 
     return name or album.name
 
 
-class AlbumDisplay:
-    """Decorate only outgoing album results. Leave provider and library objects untouched."""
+class CatalogDisplay:
+    """Decorate outgoing album and track results. Leave provider and library objects untouched."""
 
     def __init__(
         self, mass: MusicAssistant, client: MusicBrainzAPIClient, logger: logging.Logger
@@ -92,7 +90,7 @@ class AlbumDisplay:
     def install(self) -> None:
         # MA 2.10 has no provider hook for outgoing results. Retain the command's
         # own argument parsing, scopes, authentication and alias metadata.
-        for key in (LIST, *DETAIL):
+        for key in (LIST, *DETAIL, *TRACK_LISTS, *TRACK_DETAILS):
             if key in self._installed or not (original := self.mass.command_handlers.get(key)):
                 continue
             wrapped = replace(original, target=self._wrap(original))
@@ -100,7 +98,7 @@ class AlbumDisplay:
             self.mass.command_handlers[key] = wrapped
         if LIST in self._installed:
             self.logger.info(
-                "Apple Music album display active for %d commands", len(self._installed)
+                "Apple Music catalog display active for %d commands", len(self._installed)
             )
         else:
             self.logger.warning("Artist album list command unavailable on this server version")
@@ -115,18 +113,23 @@ class AlbumDisplay:
         @wraps(handler.target)
         async def display(*args: Any, **kwargs: Any) -> Any:
             result = await handler.target(*args, **kwargs)
-            listing = handler.command == LIST
-            rows = result if listing else [result]
-            if not rows or not any(apple_album(item) for item in rows):
-                return result
             try:
-                params = handler.signature.bind(*args, **kwargs).arguments
-                artist_id = params.get("item_id") if listing else None
-                shown = await self.decorate(rows, artist_id)
+                listing = handler.command == LIST or handler.command in TRACK_LISTS
+                rows = result if listing else [result]
+                if not rows:
+                    return result
+                if handler.command in TRACK_LISTS or handler.command in TRACK_DETAILS:
+                    shown = await display_tracks(self.mass, self.client, rows)
+                else:
+                    if not any(apple_item(item, Album) for item in rows):
+                        return result
+                    params = handler.signature.bind(*args, **kwargs).arguments
+                    artist_id = params.get("item_id") if listing else None
+                    shown = await self.decorate(rows, artist_id)
                 return shown if listing else shown[0]
             except Exception:
-                # A metadata or compatibility failure must not break Apple's album page.
-                self.logger.warning("Unable to localize catalog albums", exc_info=True)
+                # A metadata or compatibility failure must not break the original page.
+                self.logger.warning("Unable to localize %s", handler.command, exc_info=True)
                 return result
 
         return display
@@ -160,7 +163,7 @@ class AlbumDisplay:
                     resolved[key] = editions
 
     async def decorate(self, rows: list[Album], artist_id: str | None) -> list[Album]:
-        items = [a for a in rows if apple_album(a)]
+        items = [a for a in rows if apple_item(a, Album)]
         if not artist_id and len(items) == 1 and len(items[0].artists) == 1:
             artist_id = items[0].artists[0].item_id
         artist_id = artist_id if artist_id and artist_id.isdecimal() else None
@@ -220,7 +223,7 @@ class AlbumDisplay:
 
         output = []
         for album in rows:
-            if not apple_album(album):
+            if not apple_item(album, Album):
                 output.append(album)
                 continue
             editions = resolved.get(album.item_id, [])
