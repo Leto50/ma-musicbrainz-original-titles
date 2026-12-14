@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterable
 from typing import Any
 from urllib.parse import urlencode
 
@@ -20,7 +21,7 @@ type Release = dict[str, Any]
 LOOKUP_ERRORS = (ClientError, MusicAssistantError, TimeoutError, ValueError)
 
 
-def apple_item(item: Any, kind: type[Album] | type[Track]) -> bool:
+def apple_item(item: Any, kind: type[Album] | type[Track] | type[Artist]) -> bool:
     return (
         isinstance(item, kind)
         and item.provider != "library"
@@ -78,3 +79,25 @@ async def apple_relations(
     if not result or "urls" not in result:
         return None
     return resource_relations(result, requested, entity)
+
+
+class AlbumLinks:
+    """Share a batch of MusicBrainz URL relations between track and album lookups."""
+
+    def __init__(self, client: MusicBrainzAPIClient, related: Iterable[str] = ()) -> None:
+        self.client = client
+        self.pending = dict.fromkeys(related)
+        self.results: dict[str, dict[str, Release]] = {}
+
+    async def get(self, ids: tuple[str, ...]) -> dict[str, dict[str, Release]] | None:
+        wanted = [i for i in ids if i not in self.results]
+        if wanted:
+            # Put the missing ISRCs first, then use free slots for their album labels.
+            batch = tuple(dict.fromkeys([*wanted, *self.pending]))[:10]
+            links = await apple_relations(self.client, batch, "album")
+            if links is None:
+                return None
+            for i in batch:
+                self.pending.pop(i, None)
+                self.results[i] = links.get(i, {})
+        return {i: self.results[i] for i in ids if self.results.get(i)}

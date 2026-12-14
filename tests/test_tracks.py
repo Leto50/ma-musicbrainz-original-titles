@@ -164,6 +164,8 @@ class TrackTests(unittest.IsolatedAsyncioTestCase):
             ]
         }
         for position, codes, expected in ((2, [], "夜明け"), (1, [], "Dawn"), (2, [OTHER], "Dawn")):
+            # Each scenario is an independent MusicBrainz catalog.
+            self.view.names.catalog.clear()
             release = {
                 "id": "a",
                 "status": "Official",
@@ -177,6 +179,7 @@ class TrackTests(unittest.IsolatedAsyncioTestCase):
             self.client.get_data.side_effect = [results(), links, release]
             (shown,) = await self.command.target("91", "apple_music")
             self.assertEqual(shown.name, expected)
+        self.view.names.catalog.clear()
         self.client.get_data.reset_mock()
         self.client.get_data.side_effect = [results(recording(), recording(id="other"))]
         (shown,) = await self.command.target("91", "apple_music")

@@ -13,8 +13,9 @@ from music_assistant.helpers.external_ids import is_valid_isrc
 from music_assistant_models.enums import ExternalID
 from music_assistant_models.media_items import Track, UniqueList
 
-from .lookups import LOOKUP_ERRORS, apple_item, apple_relations, one_id
+from .lookups import LOOKUP_ERRORS, AlbumLinks, apple_item, one_id
 from .matching import duration_matches, has_cjk, japanese_name
+from .remasters import position, remaster_title
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -29,12 +30,17 @@ TRACK_LINK = re.compile(
 )
 
 
+def album_from_url(url: str | None, track_id: str) -> str | None:
+    match = TRACK_LINK.fullmatch(url or "")
+    return match[1] if match and match[2] == track_id else None
+
+
 def linked_album(track: Track) -> str | None:
     """Only trust Apple album URLs that explicitly identify this track."""
     ids = {
-        link[1]
+        album_id
         for mapping in track.provider_mappings
-        if (link := TRACK_LINK.fullmatch(mapping.url or "")) and link[2] == track.item_id
+        if (album_id := album_from_url(mapping.url, track.item_id))
     }
     return ids.pop() if len(ids) == 1 else None
 
@@ -44,12 +50,16 @@ async def missing_isrcs(
     missing: dict[str, list[int]],
     items: dict[int, Track],
     resolved: dict[int, Recording],
+    album_links: AlbumLinks,
 ) -> None:
     """An official digital edition may already be linked before its ISRCs are entered."""
     if not missing:
         return
     # Limit extra lookups for artist pages containing many separate singles.
-    links = await apple_relations(client, tuple(missing)[:8], "album") or {}
+    album_ids = tuple(missing)[:8]
+    links = await album_links.get(album_ids)
+    if links is None:
+        return
     for key, candidates in links.items():
         if len(candidates) != 1:
             continue
@@ -59,19 +69,19 @@ async def missing_isrcs(
             continue
         for i in missing[key]:
             track = items[i]
-            positions = [
-                t.get("recording") or {}
-                for disc in release.get("media", [])
-                if disc.get("position") == track.disc_number
-                for t in disc.get("tracks", [])
-                if t.get("position") == track.track_number
-            ]
-            if (
-                len(positions) == 1
-                and not positions[0].get("isrcs")
-                and compatible(track, positions[0])
-            ):
-                resolved[i] = positions[0]
+            hit = position(release, track).get("recording") or {}
+            if not hit.get("isrcs") and compatible(track, hit):
+                resolved[i] = hit
+
+    # Only for unlinked remasters. Never override an ambiguous link or a known ISRC.
+    for album_id in album_ids:
+        if album_id in links:
+            continue
+        for i in missing[album_id]:
+            track = items[i]
+            hit = await remaster_title(client, track)
+            if hit and compatible(track, hit):
+                resolved[i] = hit
 
 
 def compatible(track: Track, hit: Recording) -> bool:
@@ -84,7 +94,10 @@ def compatible(track: Track, hit: Recording) -> bool:
 
 
 async def lookup_tracks(
-    client: MusicBrainzAPIClient, items: dict[int, Track], codes: dict[int, str]
+    client: MusicBrainzAPIClient,
+    items: dict[int, Track],
+    codes: dict[int, str],
+    album_links: AlbumLinks,
 ) -> dict[int, Recording]:
     """Search in batches, then check exact ISRCs independently of search rank."""
     resolved: dict[int, Recording] = {}
@@ -115,7 +128,7 @@ async def lookup_tracks(
                         and (album_id := linked_album(track))
                     ):
                         missing[album_id].append(i)
-            await missing_isrcs(client, missing, items, resolved)
+            await missing_isrcs(client, missing, items, resolved, album_links)
     except LOOKUP_ERRORS as error:
         client.logger.debug("Partial MusicBrainz track lookup: %s", error)
     return resolved
@@ -145,7 +158,7 @@ def display_artist(
 
 
 async def display_tracks(
-    mass: MusicAssistant, client: MusicBrainzAPIClient, rows: list[Track]
+    mass: MusicAssistant, client: MusicBrainzAPIClient, rows: list[Track], album_links: AlbumLinks
 ) -> list[Track]:
     """Keep local rows intact and preserve order, guests, provider IDs and playback data."""
     items = {i: track for i, track in enumerate(rows) if apple_item(track, Track)}
@@ -174,7 +187,7 @@ async def display_tracks(
         for i, track in items.items()
         if track.duration and (code := one_id(track, ExternalID.ISRC)) and is_valid_isrc(code)
     }
-    matches = await lookup_tracks(client, items, codes)
+    matches = await lookup_tracks(client, items, codes, album_links)
     output = list(rows)
     for i, track in items.items():
         code = codes.get(i, "")

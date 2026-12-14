@@ -102,6 +102,10 @@ class MusicBrainzOriginalTitles(PluginProvider):
             self._task = self.mass.create_task(self._run(), eager_start=False)
 
     async def _run(self) -> None:
+        # MA can unload this instance while its MusicBrainz dependency starts.
+        # Keep all initial database I/O in the task cancelled by unload().
+        if self._catalog and not self._catalog.names.saved:
+            await self._catalog.names.refresh_library()
         while self._requested:
             await asyncio.sleep(2)  # coalesce related adds and metadata updates
             self._requested = False
@@ -110,6 +114,8 @@ class MusicBrainzOriginalTitles(PluginProvider):
                 return
             try:
                 await self._scan(provider)
+                if self._catalog:
+                    await self._catalog.names.refresh_library()
             except LOOKUP_ERRORS as error:
                 self.logger.warning("Display scan interrupted: %s", error)
 
