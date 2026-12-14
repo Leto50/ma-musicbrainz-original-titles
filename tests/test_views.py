@@ -16,6 +16,7 @@ from music_assistant_models.event import MassEvent
 from music_assistant_models.media_items import (
     Artist,
     ItemMapping,
+    Playlist,
     RecommendationFolder,
     SearchResults,
     UniqueList,
@@ -104,6 +105,138 @@ class ViewTests(unittest.IsolatedAsyncioTestCase):
 
     def call(self, path):
         return self.mass.command_handlers[path].target()
+
+    async def test_future_read_registration_replacement_and_removal(self):
+        registry = self.mass.command_handlers
+        path = "future/anything"
+        for scope in (Scope.LIBRARY_READ, Scope.PLAYERS_READ, Scope.QUEUES_READ):
+            raw = track()
+            nested = {"page": ([raw],), "text": "Dawn"}
+            original = replace(
+                command(path, lambda value=nested: value), required_scope=scope, alias=True
+            )
+            registry[path] = original
+            handler = registry.get(path)
+            self.assertIsNot(handler, original)
+            self.assertTrue(handler.alias)
+            self.assertEqual(handler.required_scope, scope)
+            shown = await handler.target()
+            self.assertEqual(shown["page"][0][0].name, "夜明け")
+            self.assertEqual(shown["text"], "Dawn")
+            self.assertEqual(raw.name, "Dawn")
+            registry.pop(path)
+            self.assertNotIn(path, registry)
+        self.client.get_data.assert_awaited_once()
+        registry[path] = command(path, lambda: track())
+        first = registry[path]
+        replacement = command(path, lambda: "unchanged")
+        registry[path] = replacement
+        self.assertIsNot(registry[path], first)
+        self.assertEqual(await self.call(path), "unchanged")
+        self.view.uninstall()
+        self.assertIs(self.mass.command_handlers[path], replacement)
+
+    async def test_other_scopes_and_unauthenticated_commands_are_untouched(self):
+        path = "future/mutate"
+        for scope in (
+            Scope.LIBRARY_WRITE,
+            Scope.QUEUES_CONTROL,
+            Scope.PLAYERS_CONTROL,
+            Scope.CONFIG_CORE_READ,
+            None,
+            Scope.LIBRARY_READ,
+        ):
+            handler = replace(
+                command(path, lambda: track()),
+                required_scope=scope,
+                authenticated=scope != Scope.LIBRARY_READ,
+            )
+            self.mass.command_handlers[path] = handler
+            self.assertIs(self.mass.command_handlers.get(path), handler)
+        self.client.get_data.assert_not_called()
+
+    async def test_artist_station_in_recommendations_sources_and_search(self):
+        station = Playlist(
+            provider="apple_music--1",
+            item_id="ra.42",
+            name="Example et autres artistes",
+            is_dynamic=True,
+            provider_mappings={mapping("ra.42")},
+        )
+        self.view.names.library[("apple_music", MediaType.ARTIST, "42")] = "テスト"
+        folder = RecommendationFolder(
+            item_id="top", provider="apple_music", name="Top", items=UniqueList([station])
+        )
+        ref = ItemMapping.from_item(station)
+        self.result = [
+            folder,
+            replace(queue(track()), sources=[ref]),
+            SearchResults(playlists=[station]),
+        ]
+        self.view.names.library[("apple_music", MediaType.TRACK, "2")] = "夜明け"
+        home, current, results = await self.call(HISTORY)
+        for shown in (home.items[0], current.sources[0], results.playlists[0]):
+            self.assertEqual(shown.name, "テスト et autres artistes")
+            self.assertEqual(shown.uri, station.uri)
+        self.assertTrue(home.items[0].is_dynamic)
+        self.assertEqual(station.name, "Example et autres artistes")
+        self.assertEqual(ref.name, station.name)
+        self.client.get_data.assert_not_called()
+        for other in (
+            replace(station, is_editable=True),
+            replace(station, is_dynamic=False),
+            replace(station, name="Example"),
+            replace(station, item_id="pl.42"),
+            replace(station, provider_mappings={mapping("ra.1")}),
+            replace(ref, provider="other"),
+            replace(ref, media_type=MediaType.ALBUM),
+        ):
+            self.assertIs(self.view.names.render(other), other)
+
+    async def test_station_uses_unique_artist_relation_once(self):
+        ref = ItemMapping(
+            item_id="ra.42",
+            media_type=MediaType.PLAYLIST,
+            provider="apple_music",
+            name="Example & More",
+        )
+        link = {"type": "streaming", "artist": {"id": "a", "country": "JP", "name": "桜"}}
+        self.client.get_data.return_value = {
+            "urls": [{"resource": "https://music.apple.com/fr/artist/42", "relations": [link]}]
+        }
+        page = SearchResults(playlists=[ref])
+        self.mass.command_handlers["future/find"] = command("future/find", lambda: page)
+        self.assertIs(await self.call("future/find"), page)
+        self.client.get_data.assert_not_called()
+        self.assertEqual((await self.view.format(ref)).name, "桜 & More")
+        self.assertEqual((await self.call("future/find")).playlists[0].name, "桜 & More")
+        self.client.get_data.assert_awaited_once()
+
+    async def test_media_events_outside_playback_reuse_names_only(self):
+        event = MassEvent(EventType.MEDIA_ITEM_UPDATED, "test", track())
+        self.socket._send_message_sync(event)
+        self.assertIs(self.socket.messages[-1], event)
+        self.view.names.library[("apple_music", MediaType.TRACK, "2")] = "夜明け"
+        self.socket._send_message_sync(event)
+        self.assertEqual(self.socket.messages[-1].data.name, "夜明け")
+        self.assertEqual(event.data.name, "Dawn")
+        self.assertFalse(self.view.live.tasks)
+        self.client.get_data.assert_not_called()
+
+    async def test_unrelated_stream_is_never_read_ahead(self):
+        first = object()
+
+        async def original():
+            yield first
+            raise RuntimeError("original failure")
+
+        path = "future/stream"
+        self.mass.command_handlers[path] = command(path, original)
+        stream = self.call(path)
+        self.assertIs(await anext(stream), first)
+        with self.assertRaisesRegex(RuntimeError, "original failure"):
+            await anext(stream)
+        self.client.get_data.assert_not_called()
 
     async def test_playlist_pages_and_repeated_items_stay_in_order(self):
         self.result = [track(str(i)) for i in range(1, 105)] + [track("2")]

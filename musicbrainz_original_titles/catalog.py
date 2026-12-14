@@ -1,18 +1,28 @@
-"""Display copies for Apple Music album and track commands."""
+"""Format Apple Music results at the Music Assistant API boundary."""
 
 from __future__ import annotations
 
 import asyncio
 import inspect
 import re
+from collections.abc import Iterator, MutableMapping
 from dataclasses import replace
 from functools import wraps
 from itertools import batched
 from typing import TYPE_CHECKING, Any
 
+from music_assistant.helpers.api import APICommandHandler
 from music_assistant.helpers.external_ids import is_valid_barcode
+from music_assistant_models.auth import Scope
 from music_assistant_models.enums import ExternalID, MediaType
-from music_assistant_models.media_items import Album, Artist, ItemMapping, Track, UniqueList
+from music_assistant_models.media_items import (
+    Album,
+    Artist,
+    ItemMapping,
+    SearchResults,
+    Track,
+    UniqueList,
+)
 
 from .events import LiveDisplay
 from .lookups import (
@@ -31,54 +41,44 @@ from .tracks import display_tracks
 if TYPE_CHECKING:
     import logging
 
-    from music_assistant.helpers.api import APICommandHandler
     from music_assistant.mass import MusicAssistant
     from music_assistant.providers.musicbrainz.api_client import MusicBrainzAPIClient
 
-LIST = "music/artists/artist_albums"
-ALBUM_LISTS = (LIST, "music/artists/top_albums")
-# Only read commands. Search uses the local name index without performing lookups.
-READS = {
-    *ALBUM_LISTS,
-    "music/artists/get",
-    "music/artists/get_artist",
-    "music/artists/similar_artists",
-    "music/artists/artist_tracks",
-    "music/artists/top_tracks",
-    "music/albums/get_album",
-    "music/albums/get",
-    "music/albums/album_tracks",
-    "music/albums/album_versions",
-    "music/tracks/get_track",
-    "music/tracks/get",
-    "music/tracks/track_albums",
-    "music/tracks/track_versions",
-    "music/tracks/similar_tracks",
-    "music/playlists/playlist_tracks",
-    "music/radios/radio_tracks",
-    "music/genres/tracks",
-    "music/recommendations",
-    "music/recommendations/items",
-    "music/browse",
-    "music/recently_played_items",
-    "music/in_progress_items",
-    "music/recently_added_tracks",
-    "music/item",
-    "music/item_by_uri",
-    "music/get_library_item",
-    "music/search",
-    "player_queues/all",
-    "player_queues/get",
-    "player_queues/get_active_queue",
-    "player_queues/items",
-    "players/all",
-    "players/get",
-    *(
-        f"music/{kind}/{route}"
-        for kind in ("artists", "albums", "tracks")
-        for route in ("library_items", "get_collection", "get_by_external_id")
-    ),
-}
+MEDIA_READS = {Scope.LIBRARY_READ, Scope.PLAYERS_READ, Scope.QUEUES_READ}
+
+
+class DisplayCommands(MutableMapping[str, APICommandHandler]):
+    """Look up media reads through a display wrapper, including later registrations."""
+
+    def __init__(self, view: CatalogDisplay) -> None:
+        self.view = view
+        self.original = view.mass.command_handlers
+        self.wrapped: dict[str, tuple[APICommandHandler, APICommandHandler]] = {}
+
+    def __getitem__(self, key: str) -> APICommandHandler:
+        handler = self.original[key]
+        if not handler.authenticated or handler.required_scope not in MEDIA_READS:
+            return handler
+        if (cached := self.wrapped.get(key)) and cached[0] is handler:
+            return cached[1]
+        # Preserve argument parsing, aliases, permissions and impersonation.
+        wrapped = replace(handler, target=self.view._wrap(handler))
+        self.wrapped[key] = handler, wrapped
+        return wrapped
+
+    def __setitem__(self, key: str, handler: APICommandHandler) -> None:
+        self.original[key] = handler
+        self.wrapped.pop(key, None)
+
+    def __delitem__(self, key: str) -> None:
+        del self.original[key]
+        self.wrapped.pop(key, None)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.original)
+
+    def __len__(self) -> int:
+        return len(self.original)
 
 
 def official_editions(hits: list[Release]) -> list[Release]:
@@ -124,7 +124,7 @@ def catalog_title(album: Album, editions: list[Release], japanese_artist: bool) 
 
 
 class CatalogDisplay:
-    """Decorate outgoing album and track results. Leave provider and library objects untouched."""
+    """Format outgoing media without changing provider objects or playback state."""
 
     def __init__(
         self, mass: MusicAssistant, client: MusicBrainzAPIClient, logger: logging.Logger
@@ -134,35 +134,27 @@ class CatalogDisplay:
         self.logger = logger
         self.names = DisplayNames(mass)
         self.live: LiveDisplay | None = None
-        self._installed: dict[str, tuple[APICommandHandler, APICommandHandler]] = {}
+        self._commands: DisplayCommands | None = None
 
     def install(self) -> None:
-        # MA 2.10 has no provider hook for outgoing results. Retain the command's
-        # own argument parsing, scopes, authentication and alias metadata.
-        for key in sorted(READS):
-            if key in self._installed or not (original := self.mass.command_handlers.get(key)):
-                continue
-            wrapped = replace(original, target=self._wrap(original))
-            self._installed[key] = (original, wrapped)
-            self.mass.command_handlers[key] = wrapped
-        if not self.live and getattr(self.mass, "webserver", None):
+        if self._commands is not None:
+            return
+        # Both HTTP and WebSocket requests resolve handlers from this registry.
+        self._commands = DisplayCommands(self)
+        self.mass.command_handlers = self._commands
+        if getattr(self.mass, "webserver", None):
             self.live = LiveDisplay(self)
             self.live.install()
-        if LIST in self._installed:
-            self.logger.info(
-                "Apple Music catalog display active for %d commands", len(self._installed)
-            )
-        else:
-            self.logger.warning("Artist album list command unavailable on this server version")
+        self.logger.info("Apple Music display active on media read responses")
 
     def uninstall(self) -> None:
         if self.live:
             self.live.uninstall()
             self.live = None
-        for key, (original, wrapped) in self._installed.items():
-            if self.mass.command_handlers.get(key) is wrapped:
-                self.mass.command_handlers[key] = original
-        self._installed.clear()
+        if self._commands is not None:
+            if self.mass.command_handlers is self._commands:
+                self.mass.command_handlers = self._commands.original
+            self._commands = None
 
     def _wrap(self, handler: APICommandHandler):
         if inspect.isasyncgenfunction(handler.target):
@@ -175,13 +167,16 @@ class CatalogDisplay:
                 batch = []
                 async for item in handler.target(*args, **kwargs):
                     batch.append(item)
-                    if len(batch) == 96:
-                        start = loop.time()
-                        page = await self.format(batch, budget=remaining)
-                        remaining -= loop.time() - start
-                        for shown in page:
-                            yield shown
-                        batch = []
+                    # Buffer only music rows. Other streams (such as podcast
+                    # episodes) must be able to yield their first item immediately.
+                    if len(batch) < 96 and isinstance(item, (Track, Album, Artist, ItemMapping)):
+                        continue
+                    start = loop.time()
+                    page = await self.format(batch, budget=remaining)
+                    remaining -= loop.time() - start
+                    for shown in page:
+                        yield shown
+                    batch = []
                 if batch:
                     for shown in await self.format(batch, budget=remaining):
                         yield shown
@@ -194,11 +189,21 @@ class CatalogDisplay:
             if inspect.isawaitable(result):
                 result = await result
             artist_id = None
-            if handler.command in ALBUM_LISTS:
+            # A discography can carry only a text credit. A request to the artist
+            # controller can supply the missing Apple artist ID for those albums.
+            owner = getattr(handler.target, "__self__", None)
+            if (
+                owner is not None
+                and owner is self.mass.music.artists
+                and isinstance(result, (list, tuple))
+                and any(isinstance(item, Album) for item in result)
+            ):
                 params = handler.signature.bind(*args, **kwargs).arguments
-                if params.get("provider_instance_id_or_domain") != "library":
-                    artist_id = params.get("item_id")
-            return await self.format(result, artist_id, lookup=handler.command != "music/search")
+                provider = params.get("provider_instance_id_or_domain")
+                if isinstance(provider, str) and provider.partition("--")[0] == APPLE:
+                    if isinstance(request_id := params.get("item_id"), str):
+                        artist_id = request_id
+            return await self.format(result, artist_id)
 
         return display
 
@@ -207,11 +212,11 @@ class CatalogDisplay:
         result: Any,
         artist_id: str | None = None,
         *,
-        lookup: bool = True,
         budget: float = 13.0,
     ) -> Any:
         try:
-            if lookup and budget > 0:
+            # Keep type-ahead searches local, whatever command returned the results.
+            if budget > 0 and not isinstance(result, SearchResults):
                 async with asyncio.timeout(budget):
                     await self.prepare(result, artist_id)
         except LOOKUP_ERRORS as error:
@@ -269,6 +274,8 @@ class CatalogDisplay:
                     if cached and media_key(cached) == identity:
                         tracks[item.item_id] = cached
 
+        if not (tracks or albums or artists or album_refs):
+            return
         album_links = AlbumLinks(self.client, sorted(album_refs))
         if tracks:
             rows = list(tracks.values())

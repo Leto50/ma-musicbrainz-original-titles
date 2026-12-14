@@ -13,6 +13,7 @@ from music_assistant_models.media_items import (
     Artist,
     ItemMapping,
     MediaCollection,
+    Playlist,
     RecommendationFolder,
     SearchResults,
     Track,
@@ -48,6 +49,35 @@ def media_key(item: Any) -> Key | None:
     elif not apple_item(item, type(item)):
         return None
     return APPLE, item.media_type, item.item_id
+
+
+def station_artist(item: Any) -> ItemMapping | None:
+    """Identify an Apple artist station, keeping the localized station suffix."""
+    if (
+        not isinstance(item, (Playlist, ItemMapping))
+        or item.media_type != MediaType.PLAYLIST
+        or item.provider.partition("--")[0] != APPLE
+        or not item.item_id.startswith("ra.")
+        or not item.item_id[3:].isdecimal()
+    ):
+        return None
+    if isinstance(item, Playlist) and (
+        item.is_editable
+        or not item.is_dynamic
+        or {(m.provider_domain, m.item_id) for m in item.provider_mappings}
+        != {(APPLE, item.item_id)}
+    ):
+        return None
+    # Apple can also seed a radio from a song ID. Only accept artist station labels.
+    for suffix in (" et autres artistes", " & More", " and More"):
+        if item.name.endswith(suffix) and len(item.name) > len(suffix):
+            return ItemMapping(
+                media_type=MediaType.ARTIST,
+                item_id=item.item_id[3:],
+                provider=item.provider,
+                name=item.name[: -len(suffix)],
+            )
+    return None
 
 
 def album_key(track: Track) -> Key | None:
@@ -188,6 +218,9 @@ class DisplayNames:
         if isinstance(item, (list, tuple)):
             for child in item:
                 yield from self.media(child)
+        elif type(item) is dict:
+            for child in item.values():
+                yield from self.media(child)
         elif isinstance(item, (RecommendationFolder, MediaCollection)):
             yield from self.media(item.items)
         elif isinstance(item, PlayerQueue):
@@ -196,6 +229,8 @@ class DisplayNames:
             yield from self.media(item.media_item)
         elif isinstance(item, Player):
             yield from self.media(self.player_item(item))
+        elif artist := station_artist(item):
+            yield artist
         elif (identity := media_key(item)) and identity[0] == APPLE:
             yield item
 
@@ -206,10 +241,16 @@ class DisplayNames:
             if all(a is b for a, b in zip(values, item, strict=True)):
                 return item
             return type(item)(values)
+        if type(item) is dict:
+            changes = {}
+            for key, child in item.items():
+                if (shown := self.render(child)) is not child:
+                    changes[key] = shown
+            return item | changes if changes else item
         if isinstance(item, (RecommendationFolder, MediaCollection)):
             return self._children(item, "items")
         if isinstance(item, SearchResults):
-            return self._children(item, "artists", "albums", "tracks")
+            return self._children(item, "artists", "albums", "tracks", "playlists")
         if isinstance(item, PlayerQueue):
             return self._children(item, "current_item", "next_item", "sources")
         if isinstance(item, QueueItem):
@@ -247,6 +288,11 @@ class DisplayNames:
                     album=shown.album.name if shown.album else media.album,
                 ),
             )
+        if artist := station_artist(item):
+            name = self.name(media_key(artist), artist.name)
+            if name != artist.name:
+                return replace(item, name=name + item.name[len(artist.name) :])
+            return item
         if not (identity := media_key(item)):
             return item
         name = self.name(identity, item.name)

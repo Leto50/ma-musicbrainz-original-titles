@@ -14,13 +14,8 @@ if TYPE_CHECKING:
     from .catalog import CatalogDisplay
 
 
-LIVE = {
-    EventType.QUEUE_ADDED,
-    EventType.QUEUE_UPDATED,
-    EventType.QUEUE_ITEMS_UPDATED,
-    EventType.PLAYER_ADDED,
-    EventType.PLAYER_UPDATED,
-}
+# Only playback updates can trigger a deferred refresh. Every event can reuse
+# known names once Music Assistant has filtered it for this client.
 UPDATES = {EventType.QUEUE_UPDATED, EventType.PLAYER_UPDATED}
 
 
@@ -51,7 +46,7 @@ class LiveDisplay:
 
         @wraps(send)
         def display(message):
-            if isinstance(message, MassEvent) and message.event in LIVE:
+            if isinstance(message, MassEvent):
                 try:
                     data = self.view.names.render(message.data)
                     if message.event in UPDATES:
@@ -59,7 +54,7 @@ class LiveDisplay:
                     if data is not message.data:
                         message = replace(message, data=data)
                 except Exception:
-                    self.view.logger.warning("Unable to localize playback event", exc_info=True)
+                    self.view.logger.warning("Unable to localize media event", exc_info=True)
             send(message)
 
         display.display_owner = self

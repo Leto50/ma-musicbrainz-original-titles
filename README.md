@@ -34,16 +34,18 @@ Recreate that service with `docker compose up -d musicassistant`. In Music Assis
 
 ## Where names appear
 
-The plugin uses the same display names in the following places.
+The plugin processes authenticated library, player and queue read commands through Music Assistant's shared HTTP and WebSocket command registry. It recognizes media objects in responses, including cached results and commands registered after startup. New views that return the same objects work automatically. This covers the following examples.
 
 - Artist, album and track pages, including full discographies, popular items, versions and similar artists and tracks
 - Playlists, browsing, recommendations and recently played items
 - Current and next tracks, queue entries and Music Assistant player updates
 - Search result labels, using only names already known locally. Typing never triggers a MusicBrainz request.
 
+Apple artist stations such as **Phantom Siita et autres artistes** can display **ファントムシータ et autres artistes**. The plugin checks the numeric Apple station ID and a recognized French or English artist station suffix. It preserves the suffix and leaves editable playlist names alone. It never searches arbitrary text for names.
+
 The plugin matches by media type and provider ID. When a track contains only an album name, the Apple track URL can supply the album ID if it also identifies that exact track. Old history entries may lack the information needed for a match. The plugin also checks Music Assistant's cached Apple track details for those entries.
 
-Live updates use display copies after Music Assistant has filtered the event for the connected client. Playback continues immediately. A name can change briefly after the track starts while the plugin looks it up. External devices that read their own streaming metadata can still show the provider name.
+WebSocket events reuse known names after Music Assistant has filtered the event for the connected client. Only player and queue updates can trigger a deferred lookup. Playback continues immediately. A name can change briefly after the track starts while the plugin looks it up. External devices that read their own streaming metadata can still show the provider name.
 
 ## Catalog matching
 
@@ -59,7 +61,7 @@ Artist names come from exact Apple artist IDs in the library or a single MusicBr
 
 The plugin reuses library names and keeps up to 8,192 recent catalog labels in memory. Playlist lookups run in batches. The first request can take several seconds if MusicBrainz is busy. After a 13-second lookup budget, unresolved entries keep their provider names. Music Assistant caches the MusicBrainz responses.
 
-Music Assistant 2.10.16 has no public plugin hook for formatting these results. The plugin wraps read commands and the delivery of playback events to WebSocket clients in memory. It restores the original handlers on unload. The original access checks remain in place. Recheck compatibility after server upgrades.
+Music Assistant 2.10.16 has no public plugin hook for formatting these results. The plugin wraps the command registry and WebSocket event delivery in memory. It restores them on unload. Access checks, write commands and playback controls stay in Music Assistant. New media models and already flattened text may need separate support. Recheck compatibility after server upgrades.
 
 ## How library names are selected
 

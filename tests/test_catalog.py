@@ -7,7 +7,6 @@ from unittest.mock import AsyncMock, Mock
 
 from music_assistant.helpers.api import APICommandHandler
 from music_assistant.providers.musicbrainz_original_titles.catalog import (
-    LIST,
     CatalogDisplay,
     catalog_title,
     official_editions,
@@ -15,6 +14,8 @@ from music_assistant.providers.musicbrainz_original_titles.catalog import (
 from music_assistant_models.auth import Scope
 from music_assistant_models.enums import ExternalID, MediaType
 from music_assistant_models.media_items import Album, ItemMapping, ProviderMapping, UniqueList
+
+LIST = "music/artists/artist_albums"
 
 
 def album(name="First Light", provider="apple_music"):
@@ -58,16 +59,11 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.items = [album()]
 
-        async def original(item_id, provider_instance_id_or_domain, provider_filter=None):
+        async def original(
+            controller, item_id, provider_instance_id_or_domain, provider_filter=None
+        ):
             return self.items
 
-        self.original = APICommandHandler(
-            command=LIST,
-            target=original,
-            signature=inspect.signature(original),
-            type_hints={},
-            required_scope=Scope.LIBRARY_READ,
-        )
         artists = SimpleNamespace(
             get_library_item_by_prov_id=AsyncMock(
                 return_value=SimpleNamespace(
@@ -78,6 +74,14 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
                 )
             ),
             get_library_artist_albums=AsyncMock(return_value=[]),
+        )
+        original = original.__get__(artists)
+        self.original = APICommandHandler(
+            command=LIST,
+            target=original,
+            signature=inspect.signature(original),
+            type_hints={},
+            required_scope=Scope.LIBRARY_READ,
         )
         self.mass = SimpleNamespace(
             command_handlers={LIST: self.original},
