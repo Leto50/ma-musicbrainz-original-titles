@@ -1,6 +1,6 @@
 # MusicBrainz Original Titles
 
-An experimental Music Assistant plugin for listeners whose Apple Music storefront supplies romanized or translated names for Japanese music. It uses MusicBrainz to recover original artist, album, single and track names in the imported library. Apple Music continues to handle playback.
+An experimental Music Assistant plugin for listeners whose Apple Music storefront supplies romanized or translated names for Japanese music. It uses MusicBrainz to recover original artist, album, single and track names in the imported library and in the **All albums** section of artist pages. Apple Music continues to handle playback.
 
 For example, the artist **Phantom Siita** appears as **ファントムシータ**, the album **Girlhood Memories** as **少女の日の思い出**, and the single **The Mermaid's Song** as **にんぎょひめのうた**. The plugin keeps official Latin names such as Ado.
 
@@ -8,8 +8,8 @@ For example, the artist **Phantom Siita** appears as **ファントムシータ*
 
 Tested on **Music Assistant Server 2.10.16** with Python 3.14 in Docker. The plugin uses internal server interfaces and directly updates the local library's `name` field. Back up your Music Assistant data with the server stopped before installing or upgrading. Check the mount path and compatibility again when updating the server image.
 
-- Only library entries mapped exclusively to Apple Music are eligible. Live catalog results and names already containing kana or Han characters are left alone.
-- Display changes persist after disabling the plugin. The plugin leaves the sort and search fields alone. Matching both spellings in local search is tracked in [issue #1](https://github.com/Leto50/ma-musicbrainz-original-titles/issues/1).
+- Library changes apply only to entries mapped exclusively to Apple Music. Names that already contain kana or Han characters are kept. Catalog search is unchanged.
+- Library name changes persist after disabling the plugin. Catalog-only changes disappear when you reload the page with the plugin disabled. The plugin leaves the sort and search fields alone. Matching both spellings in local search is tracked in [issue #1](https://github.com/Leto50/ma-musicbrainz-original-titles/issues/1).
 - Lookups send public catalog identifiers to the MusicBrainz mirror configured by Music Assistant. Apple Music URLs are lookup keys for MusicBrainz relations. The plugin makes no requests to Apple storefronts and needs no additional credentials.
 - MusicBrainz coverage varies. Missing or conflicting data can leave some names unchanged.
 
@@ -32,7 +32,17 @@ services:
 
 Recreate that service with `docker compose up -d musicassistant`. In Music Assistant's provider settings, enable MusicBrainz and add **MusicBrainz Original Titles**. The first pass runs in the background. Look for `Display scan finished` in the logs. Further passes run after library syncs and relevant library changes. Large libraries can take time on a cold cache.
 
-## How names are selected
+## All albums
+
+Music Assistant fetches the complete discography from the streaming provider, including albums already in the library. The plugin localizes copies of those results and the corresponding album detail responses. Opening an artist does not import the discography or rewrite the Apple Music cache. Album IDs, versions, credits, playback URIs and list order stay intact.
+
+The plugin first reuses Japanese library titles for matching Apple album IDs. For other releases it looks up barcodes in batches, checks official editions against their release group and artist credits, and can resolve a missing or ambiguous barcode through an exact Apple album link stored by MusicBrainz. When several Japanese titles conflict, the Apple title stays visible.
+
+The first request can take several seconds if MusicBrainz is busy. After a 13-second lookup budget, unresolved entries keep their provider names. Music Assistant caches the MusicBrainz responses.
+
+Music Assistant 2.10.16 has no public plugin hook for formatting these results. The plugin wraps the existing artist album list and album detail commands in memory and restores the original handlers on unload. The original access checks remain in place. Recheck compatibility after server upgrades.
+
+## How library names are selected
 
 - **Artists** use an existing MusicBrainz artist ID or an unambiguous active relation to the numeric Apple artist ID. A fallback requires two distinct solo recordings with the same artist and an exact MusicBrainz alias matching the original name.
 - **Albums and singles** use equivalent UPC and EAN barcode forms. All matching editions must be official and agree on the title, release group and artist IDs. The separate version field stays intact.

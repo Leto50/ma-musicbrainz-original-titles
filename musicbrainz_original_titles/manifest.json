@@ -4,6 +4,6 @@
   "stage": "experimental",
   "name": "MusicBrainz Original Titles",
   "codeowners": ["@Leto50"],
-  "description": "Display Japanese artist, album and track names from MusicBrainz in an imported Apple Music library.",
+  "description": "Display Japanese names from MusicBrainz in your Apple Music library and artist discographies.",
   "depends_on": "musicbrainz"
 }

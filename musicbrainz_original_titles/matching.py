@@ -29,21 +29,21 @@ def japanese_name(value: str, japanese_context: bool) -> str | None:
     return None
 
 
-def artist_relations(
-    result: dict[str, Any], requested: dict[str, str]
+def resource_relations(
+    result: dict[str, Any], requested: dict[str, str], entity: str
 ) -> dict[str, dict[str, dict[str, Any]]]:
-    """Collect all active credits by requested Apple ID, including conflicting ones."""
-    artists: dict[str, dict[str, dict[str, Any]]] = {}
+    """Collect all active links by requested Apple ID, including conflicting ones."""
+    matches: dict[str, dict[str, dict[str, Any]]] = {}
     for entry in result.get("urls", []):
         if not (apple_id := requested.get(entry.get("resource"))):
             continue
         for rel in entry.get("relations", []):
             if rel.get("ended") or rel.get("type") not in {"streaming", "purchase for download"}:
                 continue
-            artist = rel.get("artist") or {}
-            if artist.get("id") and artist.get("name"):
-                artists.setdefault(apple_id, {})[artist["id"]] = artist
-    return artists
+            item = rel.get(entity) or {}
+            if item.get("id") and item.get("name" if entity == "artist" else "title"):
+                matches.setdefault(apple_id, {})[item["id"]] = item
+    return matches
 
 
 def album_title(
@@ -51,6 +51,7 @@ def album_title(
     releases: list[dict[str, Any]],
     *,
     jp_recording: bool,
+    japanese_artist: bool = False,
     release_id: str | None = None,
     group_id: str | None = None,
 ) -> str | None:
@@ -71,7 +72,9 @@ def album_title(
         ):
             return None
         language = (release.get("text-representation") or {}).get("language")
-        if not japanese_name(title, language == "jpn" or (jp_recording and language == "mul")):
+        if not japanese_name(
+            title, japanese_artist or language == "jpn" or (jp_recording and language == "mul")
+        ):
             return None
         choices.add((title, group["id"], artists))
     if len(choices) != 1:

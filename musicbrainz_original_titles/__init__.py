@@ -6,25 +6,20 @@ import asyncio
 from collections import defaultdict
 from contextlib import suppress
 from itertools import batched
-from typing import TYPE_CHECKING, Any
-from urllib.parse import urlencode
+from typing import TYPE_CHECKING
 
-from aiohttp import ClientError
-from music_assistant.helpers.external_ids import (
-    external_id_lookup_values,
-    is_valid_barcode,
-    normalize_external_id,
-)
+from music_assistant.helpers.external_ids import is_valid_barcode
 from music_assistant.models.plugin import PluginProvider
 from music_assistant.providers.musicbrainz.api_client import MusicBrainzAPIClient
 from music_assistant.providers.musicbrainz.provider import MusicbrainzProvider
 from music_assistant_models.enums import EventType, ExternalID
-from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
+from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import Album, Artist, Track
 
+from .catalog import AlbumDisplay
+from .lookups import LOOKUP_ERRORS, Item, apple_relations, lookup_releases, one_id
 from .matching import (
     album_title,
-    artist_relations,
     has_cjk,
     japanese_name,
     matching_recordings,
@@ -38,10 +33,6 @@ if TYPE_CHECKING:
     from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.event import MassEvent
     from music_assistant_models.provider import ProviderManifest
-
-type Item = Artist | Album | Track
-type Release = dict[str, Any]
-LOOKUP_ERRORS = (ClientError, MusicAssistantError, TimeoutError, ValueError)
 
 
 async def setup(
@@ -58,40 +49,9 @@ def eligible(item: Item) -> bool:
     )
 
 
-def one_id(item: Item, kind: ExternalID) -> str | None:
-    values = {normalize_external_id(k, v) for k, v in item.external_ids if k == kind}
-    return values.pop() if len(values) == 1 else None
-
-
 def apple_id(artist: Artist) -> str | None:
     ids = {m.item_id for m in artist.provider_mappings if m.item_id.isdecimal()}
     return ids.pop() if len(ids) == 1 else None
-
-
-async def lookup_releases(
-    client: MusicBrainzAPIClient, barcodes: tuple[str, ...]
-) -> dict[str, list[Release]]:
-    """Read the actual edition fields omitted by MA's slim barcode model."""
-    variants = {
-        variant
-        for code in barcodes
-        for variant in external_id_lookup_values(ExternalID.BARCODE, code)
-        if variant.isdigit()
-    }
-    query = " OR ".join(f"barcode:{value}" for value in sorted(variants))
-    result = await client.get_data("release", query=query, limit="100")
-    if not result or result.get("offset") != 0:
-        return {}
-    releases = result.get("releases") or []
-    if result.get("count") != len(releases):
-        return {}
-    matches: dict[str, list[Release]] = defaultdict(list)
-    for release in releases:
-        value = release.get("barcode")
-        if not value or value not in variants:
-            return {}
-        matches[normalize_external_id(ExternalID.BARCODE, value)].append(release)
-    return matches
 
 
 class MusicBrainzOriginalTitles(PluginProvider):
@@ -100,10 +60,13 @@ class MusicBrainzOriginalTitles(PluginProvider):
     _unsubscribe: Callable[[], None] | None = None
     _task: asyncio.Task[None] | None = None
     _requested = False
+    _catalog: AlbumDisplay | None = None
 
     async def loaded_in_mass(self) -> None:
         # Use the same client, MusicBrainz cache and throttle as the built-in provider.
         self.client = MusicBrainzAPIClient(self.mass)
+        self._catalog = AlbumDisplay(self.mass, self.client, self.logger)
+        self._catalog.install()
         self._unsubscribe = self.mass.subscribe(
             self._schedule,
             (
@@ -115,6 +78,9 @@ class MusicBrainzOriginalTitles(PluginProvider):
         self._schedule()
 
     async def unload(self, is_removed: bool = False) -> None:
+        if self._catalog:
+            self._catalog.uninstall()
+            self._catalog = None
         if self._unsubscribe:
             self._unsubscribe()
             self._unsubscribe = None
@@ -221,21 +187,13 @@ class MusicBrainzOriginalTitles(PluginProvider):
                 by_apple[key].append(artist)
 
         for batch in batched(sorted(by_apple), 6, strict=False):
-            # These URLs are MusicBrainz relation keys only. No request goes to Apple.
-            requested = {
-                f"https://music.apple.com/{region}/artist/{key}": key
-                for key in batch
-                for region in ("fr", "gb", "us", "jp")
-            }
-            endpoint = "url?" + urlencode({"resource": list(requested)}, doseq=True)
             try:
-                result = await self.client.get_data(endpoint, inc="artist-rels")
+                matches = await apple_relations(self.client, batch, "artist")
             except LOOKUP_ERRORS as error:
                 self.logger.debug("Artist relations skipped: %s", error)
                 continue
-            if not result or "urls" not in result:
+            if matches is None:
                 continue
-            matches = artist_relations(result, requested)
             for key in batch:
                 if len(by_apple[key]) != 1:
                     continue
