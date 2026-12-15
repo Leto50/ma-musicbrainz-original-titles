@@ -30,7 +30,13 @@ services:
       - ./ma-musicbrainz-original-titles/musicbrainz_original_titles:/app/venv/lib/python3.14/site-packages/music_assistant/providers/musicbrainz_original_titles:ro
 ```
 
-Recreate that service with `docker compose up -d musicassistant`. In Music Assistant's provider settings, enable MusicBrainz and add **MusicBrainz Original Titles**. The first pass runs in the background. Look for `Display scan finished` in the logs. Further passes run after library syncs and relevant library changes. Large libraries can take time on a cold cache.
+Recreate that service with `docker compose up -d musicassistant`. In Music Assistant's provider settings, enable MusicBrainz and add **MusicBrainz Original Titles**. The first pass runs in the background. Look for `Display scan finished` in the logs. Large libraries can take time on a cold cache.
+
+## Library updates
+
+Music Assistant suppresses individual media events during a provider sync. The plugin uses temporary SQLite triggers on the server's library connection to collect changed IDs, including mapping and credit changes. These triggers and their temporary table are removed on unload or when the connection closes. They leave the permanent schema unchanged.
+
+After a sync or a burst of library events, the plugin processes only those IDs and the affected artists and albums. It updates the corresponding entries in its name index, including removals. A change to a favorite or play count alone requires no metadata lookup. A full pass runs at startup and on the first batch after 24 hours to catch missed changes. If temporary tracking is unavailable, the plugin falls back to full passes.
 
 ## Where names appear
 
@@ -45,7 +51,7 @@ Apple artist stations such as **Phantom Siita et autres artistes** can display *
 
 The plugin matches by media type and provider ID. When a track contains only an album name, the Apple track URL can supply the album ID if it also identifies that exact track. Old history entries may lack the information needed for a match. The plugin also checks Music Assistant's cached Apple track details for those entries.
 
-WebSocket events reuse known names after Music Assistant has filtered the event for the connected client. Only player and queue updates can trigger a deferred lookup. Playback continues immediately. A name can change briefly after the track starts while the plugin looks it up. External devices that read their own streaming metadata can still show the provider name.
+WebSocket events reuse known names after Music Assistant has filtered the event for the connected client. Live player updates use the same display state as the initial player list. Only player and queue updates can trigger a deferred lookup. Playback continues immediately. A name can change briefly after the track starts while the plugin looks it up. External devices that read their own streaming metadata can still show the provider name.
 
 ## Catalog matching
 
@@ -59,7 +65,7 @@ For a remaster with neither a matching ISRC nor a linked Apple edition, the plug
 
 Artist names come from exact Apple artist IDs in the library or a single MusicBrainz credit for a solo recording. This keeps the album artist from appearing as a guest under a second spelling. The plugin leaves separate guest credits in place. It keeps official Latin titles such as **HANAGATAMI**.
 
-The plugin reuses library names and keeps up to 8,192 recent catalog labels in memory. Playlist lookups run in batches. The first request can take several seconds if MusicBrainz is busy. After a 13-second lookup budget, unresolved entries keep their provider names. Music Assistant caches the MusicBrainz responses.
+The plugin reuses library names and keeps up to 8,192 recent catalog labels in memory. The plugin applies cached labels and collects missing identifiers in one pass. A second pass is needed only for responses with missing metadata. Playlist lookups run in batches. The first request can take several seconds if MusicBrainz is busy. After a 13-second lookup budget, unresolved entries keep their provider names. Music Assistant caches the MusicBrainz responses.
 
 Music Assistant 2.10.16 has no public plugin hook for formatting these results. The plugin wraps the command registry and WebSocket event delivery in memory. It restores them on unload. Access checks, write commands and playback controls stay in Music Assistant. New media models and already flattened text may need separate support. Recheck compatibility after server upgrades.
 

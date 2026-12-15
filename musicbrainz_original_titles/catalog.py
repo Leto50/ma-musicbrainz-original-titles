@@ -19,7 +19,6 @@ from music_assistant_models.media_items import (
     Album,
     Artist,
     ItemMapping,
-    SearchResults,
     Track,
     UniqueList,
 )
@@ -35,7 +34,7 @@ from .lookups import (
     one_id,
 )
 from .matching import album_title, has_cjk, japanese_name
-from .presentation import APPLE, DisplayNames, album_key, media_key
+from .presentation import APPLE, DisplayNames, Pending, media_key
 from .tracks import display_tracks
 
 if TYPE_CHECKING:
@@ -214,11 +213,22 @@ class CatalogDisplay:
         *,
         budget: float = 13.0,
     ) -> Any:
+        pending: Pending = {}
         try:
-            # Keep type-ahead searches local, whatever command returned the results.
-            if budget > 0 and not isinstance(result, SearchResults):
-                async with asyncio.timeout(budget):
-                    await self.prepare(result, artist_id)
+            display = self.names.render(result, pending if budget > 0 else None)
+        except Exception:
+            self.logger.warning("Unable to format catalog result", exc_info=True)
+            return result
+        if not pending:
+            return display
+        return await self.resolve(result, pending, artist_id, budget)
+
+    async def resolve(
+        self, result: Any, pending: Pending, artist_id: str | None = None, budget: float = 13.0
+    ) -> Any:
+        try:
+            async with asyncio.timeout(budget):
+                await self.prepare(pending, artist_id)
         except LOOKUP_ERRORS as error:
             self.logger.debug("Partial MusicBrainz display lookup: %s", error)
         except Exception:
@@ -229,30 +239,12 @@ class CatalogDisplay:
             self.logger.warning("Unable to format catalog result", exc_info=True)
             return result
 
-    async def prepare(self, result: Any, artist_id: str | None = None) -> None:
+    async def prepare(self, pending: Pending, artist_id: str | None = None) -> None:
         tracks = {}
         albums = {}
         artists = {}
         album_refs = {}
-        for item in self.names.media(result):
-            identity = media_key(item)
-            if isinstance(item, Track) and item.album:
-                if (
-                    isinstance(item.album, Album)
-                    and apple_item(item.album, Album)
-                    and self.names.needs_lookup(item.album)
-                ):
-                    albums[item.album.item_id] = item.album
-                elif (
-                    (ref := album_key(item))
-                    and ref[0] == APPLE
-                    and not self.names.known(ref)
-                    and not has_cjk(item.album.name)
-                    and (one_id(item, ExternalID.ISRC) or "").startswith("JP")
-                ):
-                    album_refs[ref[2]] = item.album
-            if not self.names.needs_lookup(item):
-                continue
+        for identity, item in pending.items():
             if isinstance(item, Track):
                 tracks[item.item_id] = item
             elif isinstance(item, Album):
@@ -260,7 +252,7 @@ class CatalogDisplay:
             elif item.media_type == MediaType.ARTIST:
                 artists[item.item_id] = item
             elif item.media_type == MediaType.ALBUM:
-                album_refs[item.item_id] = item
+                album_refs[identity[2]] = item
             elif item.media_type == MediaType.TRACK and not has_cjk(item.name):
                 # Play history often contains just an Apple ID. Use only data already
                 # cached by MA instead of issuing a separate Apple request per entry.

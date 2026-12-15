@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass, replace
+from itertools import batched
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import ExternalID, MediaType
 from music_assistant_models.media_items import (
     Album,
     Artist,
@@ -22,7 +23,8 @@ from music_assistant_models.player import Player
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 
-from .lookups import apple_item
+from .changes import KINDS, Changes
+from .lookups import apple_item, one_id
 from .matching import has_cjk
 from .tracks import album_from_url, linked_album
 
@@ -30,10 +32,10 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
 
 type Key = tuple[str, MediaType, str]
+type Pending = dict[Key, Track | Artist | Album | ItemMapping]
 
 APPLE = "apple_music"
 LIBRARY = "library"
-KINDS = (MediaType.ARTIST, MediaType.ALBUM, MediaType.TRACK)
 
 
 def media_key(item: Any) -> Key | None:
@@ -108,50 +110,99 @@ class DisplayNames:
     def __init__(self, mass: MusicAssistant) -> None:
         self.mass = mass
         self.library: dict[Key, str] = {}
-        self.saved: set[Key] = set()
+        self.saved: dict[Key, list[Key]] = {}
+        self._links: dict[Key, list[Key]] = {}
+        self._aliases: dict[Key, Key] = {}
         self.catalog: OrderedDict[Key, Label] = OrderedDict()
 
-    async def refresh_library(self) -> None:
-        # History and restored queues can contain a snapshot from before a rename.
-        names = {}
-        saved = set()
-        for kind in KINDS:
-            rows = await self.mass.music.database.get_rows_from_query(
-                f"SELECT m.item_id, m.provider_item_id, i.name FROM {kind.value}s i "
-                "JOIN provider_mappings m ON m.item_id=i.item_id AND m.media_type=:kind "
-                "WHERE m.provider_domain='apple_music' AND NOT EXISTS ("
-                "SELECT 1 FROM provider_mappings p WHERE p.item_id=m.item_id "
-                "AND p.media_type=m.media_type AND p.provider_domain!='apple_music')",
-                {"kind": kind.value},
-                limit=0,
-            )
-            for row in rows:
-                saved.add((APPLE, kind, row["provider_item_id"]))
-                if has_cjk(row["name"]):
-                    names[LIBRARY, kind, str(row["item_id"])] = row["name"]
-                    names[APPLE, kind, row["provider_item_id"]] = row["name"]
-        # A playlist import can leave a second, text-only library album alongside
-        # the real Apple edition. Require every linked track URL to agree on its ID.
+    async def refresh_library(self, changes: Changes | None = None) -> None:
+        """Read only changed library mappings and publish the new labels without yielding."""
+        db = self.mass.music.database
+        rows = []
         references: dict[str, set[str | None]] = {}
-        for row in await self.mass.music.database.get_rows_from_query(
-            "SELECT a.item_id, t.provider_item_id, t.url FROM provider_mappings a "
-            "JOIN album_tracks x ON x.album_id=a.item_id "
-            "JOIN provider_mappings t ON t.item_id=x.track_id AND t.media_type='track' "
-            "WHERE a.media_type='album' AND a.provider_domain='apple_music' "
-            "AND a.provider_item_id GLOB '*[^0-9]*' AND t.provider_domain='apple_music' "
-            "AND NOT EXISTS (SELECT 1 FROM provider_mappings p WHERE p.item_id=a.item_id "
-            "AND p.media_type='album' AND p.provider_domain!='apple_music')",
-            limit=0,
-        ):
-            references.setdefault(str(row["item_id"]), set()).add(
-                album_from_url(row["url"], row["provider_item_id"])
-            )
-        for identifier, ids in references.items():
-            if len(ids) == 1 and None not in ids:
-                if title := names.get((APPLE, MediaType.ALBUM, ids.pop())):
-                    names[LIBRARY, MediaType.ALBUM, identifier] = title
-        self.library = names
-        self.saved = saved
+        for kind in KINDS:
+            batches = batched(changes[kind], 400, strict=False) if changes is not None else ((),)
+            for ids in batches:
+                params = {"kind": kind.value}
+                if ids:
+                    params["ids"] = ids
+                result = await db.get_rows_from_query(
+                    f"SELECT m.item_id, m.provider_item_id, i.name FROM {kind.value}s i "
+                    "JOIN provider_mappings m ON m.item_id=i.item_id AND m.media_type=:kind "
+                    "WHERE m.provider_domain='apple_music' AND NOT EXISTS ("
+                    "SELECT 1 FROM provider_mappings p WHERE p.item_id=m.item_id "
+                    "AND p.media_type=m.media_type AND p.provider_domain!='apple_music')"
+                    + (" AND m.item_id IN :ids" if ids else ""),
+                    params,
+                    limit=0,
+                )
+                rows.extend((kind, row) for row in result)
+        # A text-only library album can point at a numeric edition through its
+        # tracks. Keep the link so later edition renames and deletions propagate.
+        batches = (
+            batched(changes[MediaType.ALBUM], 400, strict=False) if changes is not None else ((),)
+        )
+        for ids in batches:
+            for row in await db.get_rows_from_query(
+                "SELECT a.item_id, t.provider_item_id, t.url FROM provider_mappings a "
+                "JOIN album_tracks x ON x.album_id=a.item_id "
+                "JOIN provider_mappings t ON t.item_id=x.track_id AND t.media_type='track' "
+                "WHERE a.media_type='album' AND a.provider_domain='apple_music' "
+                "AND a.provider_item_id GLOB '*[^0-9]*' AND t.provider_domain='apple_music' "
+                "AND NOT EXISTS (SELECT 1 FROM provider_mappings p WHERE p.item_id=a.item_id "
+                "AND p.media_type='album' AND p.provider_domain!='apple_music')"
+                + (" AND a.item_id IN :ids" if ids else ""),
+                {"ids": ids} if ids else {},
+                limit=0,
+            ):
+                references.setdefault(str(row["item_id"]), set()).add(
+                    album_from_url(row["url"], row["provider_item_id"])
+                )
+
+        affected = set()
+        if changes is None:
+            for key in self.saved:
+                self.catalog.pop(key, None)
+            self.saved.clear()
+            self.library.clear()
+            self._links.clear()
+            self._aliases.clear()
+        else:
+            for kind, ids in changes.items():
+                for identifier in ids:
+                    local = (LIBRARY, kind, str(identifier))
+                    self.library.pop(local, None)
+                    self._aliases.pop(local, None)
+                    for key in self._links.pop(local, ()):
+                        self.saved[key].remove(local)
+                        affected.add(key)
+        for kind, row in rows:
+            local = (LIBRARY, kind, str(row["item_id"]))
+            key = (APPLE, kind, row["provider_item_id"])
+            self._links.setdefault(local, []).append(key)
+            self.saved.setdefault(key, []).append(local)
+            affected.add(key)
+            if has_cjk(row["name"]):
+                self.library[local] = row["name"]
+        for key in affected:
+            owners = self.saved[key]
+            if not owners:
+                del self.saved[key]
+            titles = {self.library[k] for k in owners if k in self.library}
+            title = titles.pop() if len(titles) == 1 else None
+            if not owners or self.library.get(key) != title:
+                self.catalog.pop(key, None)
+            if title:
+                self.library[key] = title
+            else:
+                self.library.pop(key, None)
+        for identifier, links in references.items():
+            if len(links) == 1 and None not in links:
+                self._aliases[LIBRARY, MediaType.ALBUM, identifier] = (
+                    APPLE,
+                    MediaType.ALBUM,
+                    links.pop(),
+                )
 
     def remember(
         self, identity: Key, name: str | None, credits: dict[str, str | None] | None = None
@@ -179,25 +230,13 @@ class DisplayNames:
             del self.catalog[identity]
         return identity in self.catalog or identity in self.saved or identity in self.library
 
-    def needs_lookup(self, item: Any) -> bool:
-        identity = media_key(item)
-        if not self.known(identity):
-            return True
-        # A previous compact album or track response only supplied a title.
-        # Resolve the full credits independently when a richer response arrives.
-        if isinstance(item, (Track, Album)):
-            credits = self.catalog[identity].credits if identity in self.catalog else {}
-            return any(
-                not has_cjk(a.name) and not self.known(media_key(a)) and a.uri not in credits
-                for a in item.artists
-            )
-        return False
-
     def name(self, identity: Key | None, original: str) -> str:
         if not identity or has_cjk(original):
             return original
         if identity in self.library:
             return self.library[identity]
+        if identity[0] == LIBRARY and (alias := self._aliases.get(identity)):
+            return self.library.get(alias, original)
         if self.known(identity) and identity in self.catalog:
             return self.catalog[identity].title or original
         return original
@@ -213,51 +252,33 @@ class DisplayNames:
             return self.mass.player_queues.get_item(media.source_id, media.queue_item_id)
         return None
 
-    def media(self, item: Any):
-        """Collect the displayable entities without traversing unrelated provider data."""
+    def render(self, item: Any, pending: Pending | None = None) -> Any:
+        """Apply known labels and collect only missing identities in the same pass."""
         if isinstance(item, (list, tuple)):
+            values = []
+            changed = False
             for child in item:
-                yield from self.media(child)
-        elif type(item) is dict:
-            for child in item.values():
-                yield from self.media(child)
-        elif isinstance(item, (RecommendationFolder, MediaCollection)):
-            yield from self.media(item.items)
-        elif isinstance(item, PlayerQueue):
-            yield from self.media((item.current_item, item.next_item, item.sources))
-        elif isinstance(item, QueueItem):
-            yield from self.media(item.media_item)
-        elif isinstance(item, Player):
-            yield from self.media(self.player_item(item))
-        elif artist := station_artist(item):
-            yield artist
-        elif (identity := media_key(item)) and identity[0] == APPLE:
-            yield item
-
-    def render(self, item: Any) -> Any:
-        """Synchronous so events never have to wait for network I/O."""
-        if isinstance(item, (list, tuple)):
-            values = [self.render(child) for child in item]
-            if all(a is b for a, b in zip(values, item, strict=True)):
-                return item
-            return type(item)(values)
+                shown = self.render(child, pending)
+                values.append(shown)
+                changed |= shown is not child
+            return type(item)(values) if changed else item
         if type(item) is dict:
             changes = {}
             for key, child in item.items():
-                if (shown := self.render(child)) is not child:
+                if (shown := self.render(child, pending)) is not child:
                     changes[key] = shown
             return item | changes if changes else item
         if isinstance(item, (RecommendationFolder, MediaCollection)):
-            return self._children(item, "items")
+            return self._children(item, pending, "items")
         if isinstance(item, SearchResults):
-            return self._children(item, "artists", "albums", "tracks", "playlists")
+            return self._children(item, None, "artists", "albums", "tracks", "playlists")
         if isinstance(item, PlayerQueue):
-            return self._children(item, "current_item", "next_item", "sources")
+            return self._children(item, pending, "current_item", "next_item", "sources")
         if isinstance(item, QueueItem):
             track = item.media_item
             if not isinstance(track, Track) or media_key(track) is None:
                 return item
-            shown = self.render(track)
+            shown = self.render(track, pending)
             if shown is track and not self._localized(track):
                 return item
             label = f"{shown.artist_str} - {shown.name}" if shown.artists else shown.name
@@ -274,59 +295,96 @@ class DisplayNames:
                 or media_key(queued.media_item) is None
             ):
                 return item
-            display_queue_item = self.render(queued)
+            display_queue_item = self.render(queued, pending)
             shown = display_queue_item.media_item
             if display_queue_item is queued and not self._localized(shown):
                 return item
             media = item.current_media
+            original = queued.media_item
+            title = shown.name
+            if original.version and media.title == f"{original.name} ({original.version})":
+                title += f" ({original.version})"
+            album_artist = media.album_artist
+            if album_artist and album_artist == original.artist_str:
+                album_artist = shown.artist_str
             return replace(
                 item,
                 current_media=replace(
                     media,
-                    title=shown.name,
+                    title=title,
+                    album_artist=album_artist,
                     artist=shown.artist_str,
                     album=shown.album.name if shown.album else media.album,
                 ),
             )
         if artist := station_artist(item):
-            name = self.name(media_key(artist), artist.name)
+            key = media_key(artist)
+            if pending is not None and key and not self.known(key):
+                pending.setdefault(key, artist)
+            name = self.name(key, artist.name)
             if name != artist.name:
                 return replace(item, name=name + item.name[len(artist.name) :])
             return item
         if not (identity := media_key(item)):
             return item
+        if identity[0] != APPLE:
+            pending = None
         name = self.name(identity, item.name)
         changes = {}
         if name != item.name:
             changes["name"] = name
+        missing = pending is not None and not self.known(identity)
         if isinstance(item, (Track, Album)):
             credits = self.catalog[identity].credits if identity in self.catalog else {}
-            artists = []
-            for artist in item.artists:
-                shown = self.render(artist)
-                if (
-                    shown is artist
-                    and not has_cjk(artist.name)
-                    and (label := credits.get(artist.uri))
-                ):
-                    shown = replace(artist, name=label)
-                artists.append(shown)
-            if any(a is not b for a, b in zip(artists, item.artists, strict=True)):
+            artists = None
+            for index, artist in enumerate(item.artists):
+                if has_cjk(artist.name):
+                    continue
+                key = media_key(artist)
+                label = self.name(key, artist.name)
+                if label == artist.name:
+                    if artist.uri in credits:
+                        label = credits[artist.uri] or artist.name
+                    elif pending is not None and not missing and not self.known(key):
+                        # A compact result may have supplied only a title.
+                        missing = True
+                if label != artist.name:
+                    if artists is None:
+                        artists = list(item.artists)
+                    artists[index] = replace(artist, name=label)
+            if artists is not None:
                 changes["artists"] = type(item.artists)(artists)
+        if missing and pending is not None:
+            # Prefer full media when both a compact and a full row are present.
+            if isinstance(item, ItemMapping):
+                pending.setdefault(identity, item)
+            else:
+                pending[identity] = item
         if isinstance(item, Track) and item.album:
-            album = self.render(item.album)
-            if identity[0] == APPLE and album is item.album:
-                title = self.name(album_key(item), album.name)
+            album = item.album
+            if isinstance(album, Album):
+                album = self.render(album, pending)
+            elif not has_cjk(album.name):
+                ref = album_key(item) if identity[0] == APPLE else media_key(album)
+                title = self.name(ref, album.name)
                 if title != album.name:
                     album = replace(album, name=title)
+                elif (
+                    pending is not None
+                    and ref
+                    and ref[0] == APPLE
+                    and not self.known(ref)
+                    and (one_id(item, ExternalID.ISRC) or "").startswith("JP")
+                ):
+                    pending.setdefault(ref, album)
             if album is not item.album:
                 changes["album"] = album
         return replace(item, **changes) if changes else item
 
-    def _children(self, item: Any, *fields: str) -> Any:
+    def _children(self, item: Any, pending: Pending | None, *fields: str) -> Any:
         changes = {}
         for field in fields:
             original = getattr(item, field)
-            if (value := self.render(original)) is not original:
+            if (value := self.render(original, pending)) is not original:
                 changes[field] = value
         return replace(item, **changes) if changes else item

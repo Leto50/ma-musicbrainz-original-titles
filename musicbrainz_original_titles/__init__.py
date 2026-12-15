@@ -3,20 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from collections import defaultdict
 from contextlib import suppress
 from itertools import batched
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from music_assistant.helpers.external_ids import is_valid_barcode
 from music_assistant.models.plugin import PluginProvider
 from music_assistant.providers.musicbrainz.api_client import MusicBrainzAPIClient
 from music_assistant.providers.musicbrainz.provider import MusicbrainzProvider
-from music_assistant_models.enums import EventType, ExternalID
+from music_assistant_models.enums import EventType, ExternalID, MediaType
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import Album, Artist, Track
 
 from .catalog import CatalogDisplay
+from .changes import Changes, LibraryChanges, evidence
 from .lookups import LOOKUP_ERRORS, Item, apple_relations, lookup_releases, one_id
 from .matching import (
     album_title,
@@ -60,6 +63,8 @@ class MusicBrainzOriginalTitles(PluginProvider):
     _unsubscribe: Callable[[], None] | None = None
     _task: asyncio.Task[None] | None = None
     _requested = False
+    _journal: LibraryChanges | None = None
+    _next_full: float = 0
     _catalog: CatalogDisplay | None = None
 
     async def loaded_in_mass(self) -> None:
@@ -73,6 +78,7 @@ class MusicBrainzOriginalTitles(PluginProvider):
                 EventType.MUSIC_SYNC_COMPLETED,
                 EventType.MEDIA_ITEM_ADDED,
                 EventType.MEDIA_ITEM_UPDATED,
+                EventType.MEDIA_ITEM_DELETED,
             ),
         )
         self._schedule()
@@ -88,14 +94,22 @@ class MusicBrainzOriginalTitles(PluginProvider):
             self._task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._task
+        if self._journal:
+            # The server may already have closed the connection during shutdown.
+            with suppress(sqlite3.Error, ValueError):
+                await self._journal.close()
+            self._journal = None
         await super().unload(is_removed)
 
     def _schedule(self, event: MassEvent | None = None) -> None:
         if not self._unsubscribe:
             return
         if event and event.event != EventType.MUSIC_SYNC_COMPLETED:
-            # Our own notifications already have a Japanese name.
-            if not isinstance(event.data, (Artist, Album, Track)) or not eligible(event.data):
+            # Removals and mixed-provider changes can invalidate existing names.
+            if (
+                not isinstance(event.data, (Artist, Album, Track))
+                or event.data.provider != "library"
+            ):
                 return
         self._requested = True
         if self._task is None or self._task.done():
@@ -104,7 +118,14 @@ class MusicBrainzOriginalTitles(PluginProvider):
     async def _run(self) -> None:
         # MA can unload this instance while its MusicBrainz dependency starts.
         # Keep all initial database I/O in the task cancelled by unload().
-        if self._catalog and not self._catalog.names.saved:
+        if self._catalog and self._journal is None:
+            self._journal = LibraryChanges(self.mass.music.database)
+            try:
+                await self._journal.install()
+            except sqlite3.Error:
+                self.logger.warning("Change tracking unavailable, using full scans", exc_info=True)
+                await self._journal.close()
+                self._journal = None
             await self._catalog.names.refresh_library()
         while self._requested:
             await asyncio.sleep(2)  # coalesce related adds and metadata updates
@@ -113,33 +134,80 @@ class MusicBrainzOriginalTitles(PluginProvider):
             if not isinstance(provider, MusicbrainzProvider):
                 return
             try:
-                await self._scan(provider)
-                if self._catalog:
-                    await self._catalog.names.refresh_library()
-            except LOOKUP_ERRORS as error:
+                await self._sync(provider)
+            except (*LOOKUP_ERRORS, sqlite3.Error) as error:
+                self._next_full = 0
                 self.logger.warning("Display scan interrupted: %s", error)
 
-    async def _scan(self, provider: MusicbrainzProvider) -> None:
+    async def _sync(self, provider: MusicbrainzProvider) -> None:
+        changes = None
+        if self._journal and self._catalog:
+            try:
+                changes = await self._journal.take(self._catalog.names.library)
+            except sqlite3.Error:
+                self.logger.warning(
+                    "Change tracking interrupted, reconciling library", exc_info=True
+                )
+                await self._journal.close()
+                self._journal = None
+        # Reconcile on startup and on the first batch after a day, including
+        # updates from other connections and previously unavailable metadata.
+        if monotonic() >= self._next_full:
+            changes = None
+        elif changes is not None and not any(changes.values()):
+            return
+        # If processing fails after consuming a batch, reconcile on the next event.
+        deadline = self._next_full
+        self._next_full = 0
+        await self._scan(provider, changes)
+        if self._catalog:
+            await self._catalog.names.refresh_library(changes)
+        self._next_full = monotonic() + 86400 if changes is None else deadline
+
+    async def _items(self, kind: MediaType, changes: Changes | None):
+        controller = self.mass.music.get_controller(kind)
+        if changes is None:
+            async for item in controller.iter_library_items(
+                order_by="timestamp_added" if kind == MediaType.TRACK else "sort_name",
+                library_items_only=False,
+            ):
+                yield item
+            return
+        for ids in batched(changes[kind], 400, strict=False):
+            for item in await controller.get_library_items_by_query(
+                extra_query_parts=[f"{controller.db_table}.item_id IN :changed_ids"],
+                extra_query_params={"changed_ids": ids},
+                in_library_only=False,
+                limit=0,
+            ):
+                yield item
+
+    async def _scan(self, provider: MusicbrainzProvider, changes: Changes | None = None) -> None:
         artists = [
-            artist
-            async for artist in self.mass.music.artists.iter_library_items(library_items_only=False)
-            if eligible(artist)
+            artist async for artist in self._items(MediaType.ARTIST, changes) if eligible(artist)
         ]
         names, unresolved = await self._artist_names(artists)
         # Keep a bounded sample only for artists with no direct identity.
         references: dict[str, dict[str, int]] = defaultdict(dict)
         jp_albums: set[str] = set()
         tracks_changed = artists_changed = 0
-        async for track in self.mass.music.tracks.iter_library_items(
-            order_by="timestamp_added", library_items_only=False
-        ):
+        if changes is not None:
+            # A second solo recording can unlock an artist even if the first
+            # track was added in an earlier sync.
+            db = self.mass.music.database
+            async for identifier, code, duration in evidence(
+                db, MediaType.ARTIST, {int(key) for key in unresolved}
+            ):
+                if len(references[identifier]) < 2:
+                    references[identifier][code] = duration
+        async for track in self._items(MediaType.TRACK, changes):
             if not track.duration or {m.provider_domain for m in track.provider_mappings} != {
                 "apple_music"
             }:
                 continue
             if not (code := one_id(track, ExternalID.ISRC)):
                 continue
-            if code.startswith("JP"):
+            if changes is None and code.startswith("JP"):
                 if track.album:
                     jp_albums.add(track.album.item_id)
                 if len(track.artists) == 1 and track.artists[0].item_id in unresolved:
@@ -166,9 +234,10 @@ class MusicBrainzOriginalTitles(PluginProvider):
             if name:
                 artists_changed += await self._display(artist, name)
 
-        albums_changed = await self._albums(jp_albums)
+        albums_changed = await self._albums(jp_albums, changes)
         self.logger.info(
-            "Display scan finished: %d artists, %d albums, %d tracks renamed",
+            "Display scan finished (%s): %d artists, %d albums, %d tracks renamed",
+            "full" if changes is None else "incremental",
             artists_changed,
             albums_changed,
             tracks_changed,
@@ -235,15 +304,21 @@ class MusicBrainzOriginalTitles(PluginProvider):
             return None
         return japanese_name(details.name, True)
 
-    async def _albums(self, jp_albums: set[str]) -> int:
+    async def _albums(self, jp_albums: set[str], changes: Changes | None) -> int:
         by_code: dict[str, list[Album]] = defaultdict(list)
-        async for album in self.mass.music.albums.iter_library_items(library_items_only=False):
+        async for album in self._items(MediaType.ALBUM, changes):
             if (
                 eligible(album)
                 and (code := one_id(album, ExternalID.BARCODE))
                 and is_valid_barcode(code)
             ):
                 by_code[code].append(album)
+        if changes is not None:
+            candidates = {int(a.item_id) for group in by_code.values() for a in group}
+            async for identifier, _, _ in evidence(
+                self.mass.music.database, MediaType.ALBUM, candidates
+            ):
+                jp_albums.add(identifier)
         changed = 0
         for batch in batched(sorted(by_code), 5, strict=False):
             try:

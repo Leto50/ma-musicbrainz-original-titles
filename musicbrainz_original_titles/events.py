@@ -7,11 +7,13 @@ from dataclasses import replace
 from functools import wraps
 from typing import TYPE_CHECKING, Any
 
+from music_assistant.models.player import Player as LivePlayer
 from music_assistant_models.enums import EventType
 from music_assistant_models.event import MassEvent
 
 if TYPE_CHECKING:
     from .catalog import CatalogDisplay
+    from .presentation import Pending
 
 
 # Only playback updates can trigger a deferred refresh. Every event can reuse
@@ -48,9 +50,15 @@ class LiveDisplay:
         def display(message):
             if isinstance(message, MassEvent):
                 try:
-                    data = self.view.names.render(message.data)
-                    if message.event in UPDATES:
-                        self._schedule(client, message, send)
+                    # Regular PLAYER_UPDATED events carry the live controller.
+                    # Its to_dict() would serialize the unformatted state after
+                    # this hook. Snapshot it now, also for the deferred refresh.
+                    if isinstance(message.data, LivePlayer):
+                        message = replace(message, data=message.data.state)
+                    pending: Pending | None = {} if message.event in UPDATES else None
+                    data = self.view.names.render(message.data, pending)
+                    if pending is not None:
+                        self._schedule(client, message, send, pending)
                     if data is not message.data:
                         message = replace(message, data=data)
                 except Exception:
@@ -60,20 +68,19 @@ class LiveDisplay:
         display.display_owner = self
         client._send_message_sync = display
 
-    def _schedule(self, client, message: MassEvent, send) -> None:
+    def _schedule(self, client, message: MassEvent, send, pending: Pending) -> None:
         # Send playback changes immediately. Only the most recent event for each
         # client and player may be refreshed after a cold MusicBrainz lookup.
         slot = (client, message.event, message.object_id)
         if previous := self.tasks.pop(slot, None):
             previous.cancel()
-        names = self.view.names
-        if not any(names.needs_lookup(item) for item in names.media(message.data)):
+        if not pending:
             return
         user = client._authenticated_user
 
         async def refresh():
             try:
-                data = await self.view.format(message.data)
+                data = await self.view.resolve(message.data, pending)
                 if (
                     self.tasks.get(slot) is asyncio.current_task()
                     and data is not message.data

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from music_assistant.helpers.api import APICommandHandler
+from music_assistant.models.player import Player as LivePlayer
 from music_assistant.providers.musicbrainz_original_titles.catalog import CatalogDisplay
 from music_assistant.providers.musicbrainz_original_titles.remasters import remaster_title
 from music_assistant_models.auth import Scope
@@ -105,6 +106,33 @@ class ViewTests(unittest.IsolatedAsyncioTestCase):
 
     def call(self, path):
         return self.mass.command_handlers[path].target()
+
+    async def test_warm_results_are_rendered_once_without_preparing_lookups(self):
+        item = track()
+        self.result = [item]
+        await self.call(HISTORY)
+        self.view.prepare = AsyncMock()
+        names = self.view.names
+        names.render = Mock(wraps=names.render)
+        self.assertEqual((await self.call(HISTORY))[0].name, "夜明け")
+        self.assertEqual(sum(call.args[0] is item for call in names.render.call_args_list), 1)
+        self.view.prepare.assert_not_awaited()
+        self.client.get_data.assert_awaited_once()
+
+    async def test_full_and_compact_items_share_one_lookup_in_both_orders(self):
+        for compact_first in (True, False):
+            self.view.names.catalog.clear()
+            self.client.get_data.reset_mock()
+            item = track()
+            rows = [item, ItemMapping.from_item(item)]
+            self.result = rows[::-1] if compact_first else rows
+            self.assertEqual([x.name for x in await self.call(HISTORY)], ["夜明け", "夜明け"])
+            self.client.get_data.assert_awaited_once()
+
+    async def test_nested_search_never_requests_missing_names(self):
+        self.result = {"nested": SearchResults(tracks=[track()])}
+        self.assertIs(await self.call(HISTORY), self.result)
+        self.client.get_data.assert_not_called()
 
     async def test_future_read_registration_replacement_and_removal(self):
         registry = self.mass.command_handlers
@@ -347,6 +375,48 @@ class ViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(shown.current_media.title, "夜明け")
         self.assertEqual(player.current_media.title, "Dawn")
         self.assertEqual(shown.current_media.uri, "source")
+
+    async def test_live_player_controller_does_not_restore_romanized_credits(self):
+        # The controller sends a state snapshot on connect but later sends
+        # the player itself. The track title may already be Japanese.
+        item = replace(track(), name="夜明け")
+        current = queue(item).current_item
+        self.mass.player_queues.get_item.return_value = current
+        live = LivePlayer.__new__(LivePlayer)
+        live._state = Player(
+            player_id="test",
+            provider="test",
+            type=PlayerType.PLAYER,
+            name="Player",
+            available=True,
+            device_info=DeviceInfo(),
+            current_media=PlayerMedia(
+                uri=item.uri,
+                source_id="test",
+                queue_item_id=current.queue_item_id,
+                title="夜明け (Live)",
+                artist="Example",
+                album="First Light",
+                album_artist="Example",
+                elapsed_time=42,
+            ),
+        )
+        event = MassEvent(EventType.PLAYER_UPDATED, "test", live)
+        self.socket._send_message_sync(event)
+        await asyncio.gather(*self.view.live.tasks.values())
+        self.assertEqual(len(self.socket.messages), 2)
+        for obj in (live.state, live):
+            self.socket._send_message_sync(replace(event, data=obj))
+        for message in self.socket.messages[1:]:
+            media = message.data.current_media
+            self.assertEqual(
+                (media.title, media.artist, media.album_artist),
+                ("夜明け (Live)", "テスト", "テスト"),
+            )
+            self.assertEqual((media.album, media.elapsed_time), ("First Light", 42))
+        self.assertEqual(live.state.current_media.artist, "Example")
+        self.assertEqual(current.media_item.artist_str, "Example")
+        self.client.get_data.assert_awaited_once()
 
     async def test_live_events_keep_time_updates_and_unload_cleanly(self):
         new = Socket()
