@@ -6,7 +6,7 @@ For example, the artist **Phantom Siita** appears as **ファントムシータ*
 
 ## Before installing
 
-Tested on **Music Assistant Server 2.10.16** with Python 3.14 in Docker. The plugin uses internal server interfaces and directly updates the local library's `name` field. Back up your Music Assistant data with the server stopped before installing or upgrading. Check the mount path and compatibility again when updating the server image.
+Tested on **Music Assistant Server 2.11.0** with Python 3.14 in Docker. The offline tests also pass on 2.10.16. The plugin uses internal server interfaces and directly updates the local library's `name` field. Back up your Music Assistant data with the server stopped before installing or upgrading. Check the mount path and compatibility again when updating the server image.
 
 - Library changes apply only to entries mapped exclusively to Apple Music. Names that already contain kana or Han characters are kept. Search queries, ranking and result membership stay unchanged.
 - Library name changes persist after disabling the plugin. Catalog-only changes disappear when you reload the page with the plugin disabled. The plugin leaves the sort and search fields alone. Matching both spellings in local search is tracked in [issue #1](https://github.com/Leto50/ma-musicbrainz-original-titles/issues/1).
@@ -59,15 +59,17 @@ Music Assistant fetches the complete discography from the streaming provider, in
 
 The plugin first reuses Japanese library titles for matching Apple album IDs. For other releases it looks up barcodes in batches, checks official editions against their release group and artist credits, and can resolve a missing or ambiguous barcode through an exact Apple album link stored by MusicBrainz. When several Japanese titles conflict, the Apple title stays visible.
 
-Music Assistant can mix saved tracks and Apple Music tracks on the same album page. The plugin formats the Apple rows after this merge. It also covers artist tracks, top tracks and track details. It matches ISRCs in batches and requires a unique recording within six seconds of the track duration. An existing recording ID must agree. For a Japanese ISRC absent from the search index, the plugin can check up to eight linked Apple editions per request. This fallback requires one official edition, the same disc and track position, a matching duration and no ISRC on the MusicBrainz recording.
+Music Assistant can mix saved tracks and Apple Music tracks on the same album page. The plugin formats the Apple rows after this merge. It also covers artist tracks, top tracks and track details. It matches ISRCs in batches and requires a unique recording within six seconds of the track duration. An existing recording ID must agree. For a Japanese ISRC absent from the search index, the plugin can check linked Apple editions in batches of ten. This fallback requires one official edition, the same disc and track position, a matching duration and no ISRC on the MusicBrainz recording.
 
 For a remaster with neither a matching ISRC nor a linked Apple edition, the plugin can cross-check two MusicBrainz listings. It requires a unique official edition with the exact album name and artist credit. A romanized listing in the same release group must identify the same recording at the same disc and track position with the exact romanized song title and a compatible duration. The official recording supplies the display name. Its version, including any remaster year, stays intact.
 
 Artist names come from exact Apple artist IDs in the library or a single MusicBrainz credit for a solo recording. This keeps the album artist from appearing as a guest under a second spelling. The plugin leaves separate guest credits in place. It keeps official Latin titles such as **HANAGATAMI**.
 
-The plugin reuses library names and keeps up to 8,192 recent catalog labels in memory. The plugin applies cached labels and collects missing identifiers in one pass. A second pass is needed only for responses with missing metadata. Playlist lookups run in batches. The first request can take several seconds if MusicBrainz is busy. After a 13-second lookup budget, unresolved entries keep their provider names. Music Assistant caches the MusicBrainz responses.
+The plugin reuses library names and keeps up to 8,192 recent catalog labels in memory. It applies cached labels and collects missing identifiers in one pass. Browsing never waits for MusicBrainz for more than 100 ms per response. A lookup started by the request gets that short chance to finish from Music Assistant's cache. A lookup already running for an earlier request adds no delay. Missing names keep their Apple spelling until a later view. Names found so far are kept even if the MusicBrainz mirror is too slow to finish a page.
 
-Music Assistant 2.10.16 has no public plugin hook for formatting these results. The plugin wraps the command registry and WebSocket event delivery in memory. It restores them on unload. Access checks, write commands and playback controls stay in Music Assistant. New media models and already flattened text may need separate support. Recheck compatibility after server upgrades.
+Background workers share lookups across pages, clients, players and the library scan. MusicBrainz results are cached by ISRC, barcode, artist ID and Apple ID for a day, including across restarts, and confirmed misses for an hour. A failed or truncated response is never recorded as a miss. It is retried after a growing delay. Playback refreshes get a reserved worker. The library scan runs at low request priority on Music Assistant 2.11.
+
+Music Assistant 2.11 has no public plugin hook for formatting these results. The plugin wraps the command registry and WebSocket event delivery in memory. It restores them on unload. Access checks, write commands and playback controls stay in Music Assistant. New media models and already flattened text may need separate support. Recheck compatibility after server upgrades.
 
 ## How library names are selected
 
@@ -89,6 +91,6 @@ Run from the repository root with the tested server image available locally.
 docker run --rm --network none \
   -v "$PWD/musicbrainz_original_titles:/app/venv/lib/python3.14/site-packages/music_assistant/providers/musicbrainz_original_titles:ro" \
   -v "$PWD/tests:/tests:ro" \
-  --entrypoint /app/venv/bin/python ghcr.io/music-assistant/server:2.10.16 \
+  --entrypoint /app/venv/bin/python ghcr.io/music-assistant/server:2.11.0 \
   -B -m unittest discover -s /tests -v
 ```
