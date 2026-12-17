@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from itertools import batched
@@ -101,7 +102,8 @@ def album_key(track: Track) -> Key | None:
 class Label:
     expires: float
     title: str | None
-    credits: dict[str, str | None]
+    credits: dict[str, tuple[float, str | None]]
+    compact: bool
 
 
 class DisplayNames:
@@ -113,6 +115,9 @@ class DisplayNames:
         self.saved: dict[Key, list[Key]] = {}
         self._links: dict[Key, list[Key]] = {}
         self._aliases: dict[Key, Key] = {}
+        self.revision = 0
+        self.index_ready = False
+        self._queued: dict[tuple[str, str], QueueItem | None] = {}
         self.catalog: OrderedDict[Key, Label] = OrderedDict()
 
     async def refresh_library(self, changes: Changes | None = None) -> None:
@@ -159,6 +164,8 @@ class DisplayNames:
                     album_from_url(row["url"], row["provider_item_id"])
                 )
 
+        self.index_ready = True
+        self.revision += 1
         affected = set()
         if changes is None:
             for key in self.saved:
@@ -205,30 +212,69 @@ class DisplayNames:
                 )
 
     def remember(
-        self, identity: Key, name: str | None, credits: dict[str, str | None] | None = None
+        self,
+        identity: Key,
+        name: str | None,
+        credits: dict[str, str | None] | None = None,
+        *,
+        verified: bool = True,
+        compact: bool = False,
     ) -> None:
+        """Expire each field independently. Never promote a failure to a negative hit."""
         if identity[0] != APPLE:
             return
-        previous = self.catalog.get(identity)
-        label = name if name and has_cjk(name) else None
-        if previous:
-            label = label or previous.title
-            credits = previous.credits | (credits or {})
-        self.catalog[identity] = Label(
-            monotonic() + (3600 if label or any((credits or {}).values()) else 120),
-            label,
-            credits or {},
-        )
+        now = monotonic()
+        old = self._entry(identity)
+        title = old.title if old and old.expires > now else None
+        expires = old.expires if old else 0
+        labels = dict(old.credits) if old else {}
+        if name and has_cjk(name):
+            if name != title:
+                self.revision += 1
+            title, expires = name, now + 3600
+        elif not title and verified:
+            expires = now + (30 if compact else 600)
+        elif old:
+            compact = old.compact
+        for uri, value in (credits or {}).items():
+            if value:
+                if labels.get(uri, (0, None))[1] != value:
+                    self.revision += 1
+                labels[uri] = now + 3600, value
+            elif verified and uri not in labels:
+                labels[uri] = now + 600, None
+        if expires <= now and not labels:
+            return
+        self.catalog[identity] = Label(expires, title, labels, compact)
         self.catalog.move_to_end(identity)
         if len(self.catalog) > 8192:
             self.catalog.popitem(last=False)
 
-    def known(self, identity: Key | None) -> bool:
+    def _entry(self, identity: Key) -> Label | None:
+        if (entry := self.catalog.get(identity)) is None:
+            return None
+        now = monotonic()
+        if any(end <= now for end, _ in entry.credits.values()):
+            entry = replace(
+                entry, credits={k: v for k, v in entry.credits.items() if v[0] > now}
+            )
+            self.catalog[identity] = entry
+        if entry.expires <= now and not entry.credits:
+            del self.catalog[identity]
+            return None
+        self.catalog.move_to_end(identity)
+        return entry
+
+    def known(self, identity: Key | None, *, full: bool = False) -> bool:
         if not identity:
             return False
-        if (entry := self.catalog.get(identity)) and entry.expires <= monotonic():
-            del self.catalog[identity]
-        return identity in self.catalog or identity in self.saved or identity in self.library
+        if identity in self.library:
+            return True
+        entry = self._entry(identity)
+        return bool(
+            entry and entry.expires > monotonic()
+            and (entry.title or not full or not entry.compact)
+        )
 
     def name(self, identity: Key | None, original: str) -> str:
         if not identity or has_cjk(original):
@@ -237,8 +283,8 @@ class DisplayNames:
             return self.library[identity]
         if identity[0] == LIBRARY and (alias := self._aliases.get(identity)):
             return self.library.get(alias, original)
-        if self.known(identity) and identity in self.catalog:
-            return self.catalog[identity].title or original
+        if (entry := self._entry(identity)) and entry.expires > monotonic():
+            return entry.title or original
         return original
 
     def _localized(self, track: Track) -> bool:
@@ -249,7 +295,14 @@ class DisplayNames:
     def player_item(self, player: Player) -> QueueItem | None:
         media = player.current_media
         if media and media.source_id and media.queue_item_id:
-            return self.mass.player_queues.get_item(media.source_id, media.queue_item_id)
+            # Several clients consume one broadcast synchronously. Discard this
+            # index at the next event-loop turn, before later queue changes.
+            key = (media.source_id, media.queue_item_id)
+            if key not in self._queued:
+                if not self._queued:
+                    asyncio.get_running_loop().call_soon(self._queued.clear)
+                self._queued[key] = self.mass.player_queues.get_item(*key)
+            return self._queued[key]
         return None
 
     def render(self, item: Any, pending: Pending | None = None) -> Any:
@@ -319,7 +372,7 @@ class DisplayNames:
             )
         if artist := station_artist(item):
             key = media_key(artist)
-            if pending is not None and key and not self.known(key):
+            if pending is not None and key and not has_cjk(artist.name) and not self.known(key):
                 pending.setdefault(key, artist)
             name = self.name(key, artist.name)
             if name != artist.name:
@@ -333,9 +386,14 @@ class DisplayNames:
         changes = {}
         if name != item.name:
             changes["name"] = name
-        missing = pending is not None and not self.known(identity)
+        missing = (
+            pending is not None
+            and not has_cjk(name)
+            and not self.known(identity, full=not isinstance(item, ItemMapping))
+        )
         if isinstance(item, (Track, Album)):
-            credits = self.catalog[identity].credits if identity in self.catalog else {}
+            entry = self._entry(identity)
+            credits = entry.credits if entry else {}
             artists = None
             for index, artist in enumerate(item.artists):
                 if has_cjk(artist.name):
@@ -344,7 +402,7 @@ class DisplayNames:
                 label = self.name(key, artist.name)
                 if label == artist.name:
                     if artist.uri in credits:
-                        label = credits[artist.uri] or artist.name
+                        label = credits[artist.uri][1] or artist.name
                     elif pending is not None and not missing and not self.known(key):
                         # A compact result may have supplied only a title.
                         missing = True
@@ -359,7 +417,11 @@ class DisplayNames:
             if isinstance(item, ItemMapping):
                 pending.setdefault(identity, item)
             else:
-                pending[identity] = item
+                # Supply already known track fields to the resolver as well.
+                # Album matching still needs the provider's original credits.
+                pending[identity] = (
+                    replace(item, **changes) if changes and isinstance(item, Track) else item
+                )
         if isinstance(item, Track) and item.album:
             album = item.album
             if isinstance(album, Album):

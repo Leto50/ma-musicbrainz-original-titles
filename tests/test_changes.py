@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 
 from music_assistant.helpers.database import DatabaseConnection
 from music_assistant.providers.musicbrainz_original_titles import MusicBrainzOriginalTitles
-from music_assistant.providers.musicbrainz_original_titles.changes import LibraryChanges, evidence
+from music_assistant.providers.musicbrainz_original_titles.changes import LibraryChanges, isrc_samples
 from music_assistant.providers.musicbrainz_original_titles.presentation import DisplayNames
 from music_assistant_models.enums import MediaType
 
@@ -127,7 +127,7 @@ class ChangeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_matching_reads_old_solo_credits_and_rejects_ambiguous_evidence(self):
         async def sample():
-            return [row async for row in evidence(self.db, ARTIST, {9})]
+            return [row async for row in isrc_samples(self.db, ARTIST, {9})]
 
         self.assertEqual(await sample(), [("9", "JPABC2400001", 200)])
         await self.write("INSERT INTO track_artists VALUES(1,10)")
@@ -135,7 +135,7 @@ class ChangeTests(unittest.IsolatedAsyncioTestCase):
         await self.write("DELETE FROM track_artists WHERE artist_id=10")
         await self.write("INSERT INTO external_id_lookup VALUES('track',1,'isrc','JPABC2400002')")
         self.assertFalse(await sample())
-        self.assertFalse([row async for row in evidence(self.db, ALBUM, {8})])
+        self.assertFalse([row async for row in isrc_samples(self.db, ALBUM, {8})])
 
     async def test_reconciliation_after_failure_and_deadline(self):
         await self.write("UPDATE albums SET name='Example'")

@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from collections import defaultdict
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from itertools import batched
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from music_assistant.helpers.external_ids import is_valid_barcode
+from music_assistant.helpers import throttle_retry
+from music_assistant.helpers.external_ids import is_valid_barcode, is_valid_isrc
 from music_assistant.models.plugin import PluginProvider
 from music_assistant.providers.musicbrainz.api_client import MusicBrainzAPIClient
 from music_assistant.providers.musicbrainz.provider import MusicbrainzProvider
@@ -19,13 +20,22 @@ from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import Album, Artist, Track
 
 from .catalog import CatalogDisplay
-from .changes import Changes, LibraryChanges, evidence
-from .lookups import LOOKUP_ERRORS, Item, apple_relations, lookup_releases, one_id
+from .changes import Changes, LibraryChanges, isrc_samples
+from .evidence import EvidenceClient
+from .lookups import (
+    LOOKUP_ERRORS,
+    Item,
+    apple_relations,
+    lookup_artists,
+    lookup_recordings,
+    lookup_releases,
+    one_id,
+)
 from .matching import (
     album_title,
+    duration_matches,
     has_cjk,
     japanese_name,
-    matching_recordings,
     recording_at_position,
 )
 
@@ -57,6 +67,20 @@ def apple_id(artist: Artist) -> str | None:
     return ids.pop() if len(ids) == 1 else None
 
 
+def _recordings(
+    code: str, duration: int, candidates: list[dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """Check the duration against this library track, even for cached candidates."""
+    return {
+        r["id"]: r
+        for r in candidates
+        if r.get("id")
+        and not r.get("video")
+        and code in (r.get("isrcs") or ())
+        and duration_matches(duration, r.get("length"))
+    }
+
+
 class MusicBrainzOriginalTitles(PluginProvider):
     """Update display names after imports, including forced library refreshes."""
 
@@ -65,11 +89,12 @@ class MusicBrainzOriginalTitles(PluginProvider):
     _requested = False
     _journal: LibraryChanges | None = None
     _next_full: float = 0
+    _initial_index = False
     _catalog: CatalogDisplay | None = None
 
     async def loaded_in_mass(self) -> None:
         # Use the same client, MusicBrainz cache and throttle as the built-in provider.
-        self.client = MusicBrainzAPIClient(self.mass)
+        self.client = EvidenceClient(MusicBrainzAPIClient(self.mass), self.mass)
         self._catalog = CatalogDisplay(self.mass, self.client, self.logger)
         self._catalog.install()
         self._unsubscribe = self.mass.subscribe(
@@ -94,6 +119,8 @@ class MusicBrainzOriginalTitles(PluginProvider):
             self._task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._task
+        if client := getattr(self, "client", None):
+            client.close()
         if self._journal:
             # The server may already have closed the connection during shutdown.
             with suppress(sqlite3.Error, ValueError):
@@ -127,6 +154,7 @@ class MusicBrainzOriginalTitles(PluginProvider):
                 await self._journal.close()
                 self._journal = None
             await self._catalog.names.refresh_library()
+            self._initial_index = self._journal is not None
         while self._requested:
             await asyncio.sleep(2)  # coalesce related adds and metadata updates
             self._requested = False
@@ -150,6 +178,12 @@ class MusicBrainzOriginalTitles(PluginProvider):
                 )
                 await self._journal.close()
                 self._journal = None
+        # Keep the initial index useful during the first slow scan. Refresh only
+        # its journal delta afterwards. A later full reconciliation always rereads
+        # the database, including writes from other connections.
+        startup = getattr(self, "_initial_index", False) and changes is not None
+        self._initial_index = False
+        refresh = changes
         # Reconcile on startup and on the first batch after a day, including
         # updates from other connections and previously unavailable metadata.
         if monotonic() >= self._next_full:
@@ -159,18 +193,28 @@ class MusicBrainzOriginalTitles(PluginProvider):
         # If processing fails after consuming a batch, reconcile on the next event.
         deadline = self._next_full
         self._next_full = 0
-        await self._scan(provider, changes)
+        # Request priority was added in Music Assistant 2.11.
+        with (
+            throttle_retry.request_priority(throttle_retry.RequestPriority.LOW)
+            if hasattr(throttle_retry, "request_priority")
+            else nullcontext()
+        ):
+            await self._scan(provider, changes)
         if self._catalog:
-            await self._catalog.names.refresh_library(changes)
+            if startup and self._journal and refresh is not None:
+                await self._journal.include_pending(refresh)
+                if any(refresh.values()):
+                    await self._catalog.names.refresh_library(refresh)
+            else:
+                await self._catalog.names.refresh_library(changes)
         self._next_full = monotonic() + 86400 if changes is None else deadline
 
     async def _items(self, kind: MediaType, changes: Changes | None):
         controller = self.mass.music.get_controller(kind)
         if changes is None:
-            async for item in controller.iter_library_items(
-                order_by="timestamp_added" if kind == MediaType.TRACK else "sort_name",
-                library_items_only=False,
-            ):
+            # Evidence selection is ordered separately. Use the shared iterator
+            # defaults across MA 2.10 (order_by) and 2.11 (sort_field).
+            async for item in controller.iter_library_items(library_items_only=False):
                 yield item
             return
         for ids in batched(changes[kind], 400, strict=False):
@@ -190,50 +234,53 @@ class MusicBrainzOriginalTitles(PluginProvider):
         # Keep a bounded sample only for artists with no direct identity.
         references: dict[str, dict[str, int]] = defaultdict(dict)
         jp_albums: set[str] = set()
-        tracks_changed = artists_changed = 0
-        if changes is not None:
-            # A second solo recording can unlock an artist even if the first
-            # track was added in an earlier sync.
-            db = self.mass.music.database
-            async for identifier, code, duration in evidence(
-                db, MediaType.ARTIST, {int(key) for key in unresolved}
-            ):
-                if len(references[identifier]) < 2:
-                    references[identifier][code] = duration
+        tracks_changed = 0
+        # Always use the same chronological order for the two solo credits.
+        db = self.mass.music.database
+        async for identifier, code, duration in isrc_samples(
+            db, MediaType.ARTIST, {int(key) for key in unresolved}
+        ):
+            if len(references[identifier]) < 2 and is_valid_isrc(code):
+                references[identifier][code] = duration
+        tracks: list[tuple[Track, str]] = []
         async for track in self._items(MediaType.TRACK, changes):
             if not track.duration or {m.provider_domain for m in track.provider_mappings} != {
                 "apple_music"
             }:
                 continue
-            if not (code := one_id(track, ExternalID.ISRC)):
+            if not (code := one_id(track, ExternalID.ISRC)) or not is_valid_isrc(code):
                 continue
-            if changes is None and code.startswith("JP"):
-                if track.album:
-                    jp_albums.add(track.album.item_id)
-                if len(track.artists) == 1 and track.artists[0].item_id in unresolved:
-                    sample = references[track.artists[0].item_id]
-                    if len(sample) < 2:
-                        sample[code] = track.duration
-            if not eligible(track):
-                continue
-            try:
-                name = await self._track_name(provider, track, code)
-            except LOOKUP_ERRORS as error:
-                self.logger.debug("Track lookup skipped: %s", error)
-                continue
-            if name:
-                tracks_changed += await self._display(track, name)
+            if changes is None and code.startswith("JP") and track.album:
+                jp_albums.add(track.album.item_id)
+            if not has_cjk(track.name) and track.provider == "library":
+                tracks.append((track, code))
+                if len(tracks) == 24:
+                    tracks_changed += await self._tracks(tracks)
+                    tracks.clear()
+        if tracks:
+            tracks_changed += await self._tracks(tracks)
 
-        for artist in artists:
-            name = names.get(artist.item_id)
-            if not name and len(sample := references.get(artist.item_id, {})) == 2:
+        candidates = [a for a in artists if len(references.get(a.item_id, {})) == 2]
+        for group in batched(candidates, 12, strict=False):
+            codes = {code for a in group for code in references[a.item_id]}
+            try:
+                recordings = await lookup_recordings(self.client, tuple(sorted(codes)))
+            except LOOKUP_ERRORS as error:
+                self.logger.debug("Artist recording lookup skipped: %s", error)
+                continue
+            for artist in group:
                 try:
-                    name = await self._artist_from_tracks(provider, artist, sample)
+                    name = await self._artist_from_tracks(
+                        provider, artist, references[artist.item_id], recordings
+                    )
                 except LOOKUP_ERRORS as error:
                     self.logger.debug("Artist credit lookup skipped: %s", error)
-            if name:
-                artists_changed += await self._display(artist, name)
-
+                    continue
+                if name:
+                    names[artist.item_id] = name
+        artists_changed = await self._display_many(
+            [(a, names[a.item_id]) for a in artists if a.item_id in names]
+        )
         albums_changed = await self._albums(jp_albums, changes)
         self.logger.info(
             "Display scan finished (%s): %d artists, %d albums, %d tracks renamed",
@@ -247,21 +294,28 @@ class MusicBrainzOriginalTitles(PluginProvider):
         names: dict[str, str] = {}
         unresolved: set[str] = set()
         by_apple: dict[str, list[Artist]] = defaultdict(list)
+        by_mbid: dict[str, list[Artist]] = defaultdict(list)
         for artist in artists:
             if artist.mbid:
-                try:
-                    details = await self.client.get_data(f"artist/{artist.mbid}")
-                except LOOKUP_ERRORS as error:
-                    self.logger.debug("Artist lookup skipped: %s", error)
-                    continue
-                if details and (
-                    name := japanese_name(details["name"], details.get("country") == "JP")
-                ):
-                    names[artist.item_id] = name
+                by_mbid[artist.mbid].append(artist)
             elif key := apple_id(artist):
                 by_apple[key].append(artist)
 
-        for batch in batched(sorted(by_apple), 6, strict=False):
+        for batch in batched(sorted(by_mbid), 24, strict=False):
+            try:
+                matches = await lookup_artists(self.client, batch)
+            except LOOKUP_ERRORS as error:
+                self.logger.debug("Artist lookup skipped: %s", error)
+                continue
+            for key in batch:
+                details = matches.get(key)
+                if details and details.get("id") == key and (
+                    name := japanese_name(details["name"], details.get("country") == "JP")
+                ):
+                    for artist in by_mbid[key]:
+                        names[artist.item_id] = name
+
+        for batch in batched(sorted(by_apple), 10, strict=False):
             try:
                 matches = await apple_relations(self.client, batch, "artist")
             except LOOKUP_ERRORS as error:
@@ -283,20 +337,25 @@ class MusicBrainzOriginalTitles(PluginProvider):
         return names, unresolved
 
     async def _artist_from_tracks(
-        self, provider: MusicbrainzProvider, artist: Artist, sample: dict[str, int]
+        self,
+        provider: MusicbrainzProvider,
+        artist: Artist,
+        sample: dict[str, int],
+        matches: dict[str, list[dict[str, Any]]],
     ) -> str | None:
         """Require two distinct solo credits and an exact alias for the Apple artist."""
         recordings: set[str] = set()
         credits: set[str] = set()
         for code, duration in sample.items():
-            hits = matching_recordings(duration, await provider.get_recordings_by_isrc(code))
+            hits = _recordings(code, duration, matches.get(code, []))
             if len(hits) != 1:
                 return None
-            recording = await provider.get_recording_details(next(iter(hits)))
-            if len(recording.artist_credit) != 1:
+            rid, recording = next(iter(hits.items()))
+            credit = recording.get("artist-credit") or []
+            if len(credit) != 1 or not (mbid := (credit[0].get("artist") or {}).get("id")):
                 return None
-            recordings.add(recording.id)
-            credits.add(recording.artist_credit[0].artist.id)
+            recordings.add(rid)
+            credits.add(mbid)
         if len(recordings) != 2 or len(credits) != 1:
             return None
         details = await provider.get_artist_details(credits.pop())
@@ -315,7 +374,7 @@ class MusicBrainzOriginalTitles(PluginProvider):
                 by_code[code].append(album)
         if changes is not None:
             candidates = {int(a.item_id) for group in by_code.values() for a in group}
-            async for identifier, _, _ in evidence(
+            async for identifier, _, _ in isrc_samples(
                 self.mass.music.database, MediaType.ALBUM, candidates
             ):
                 jp_albums.add(identifier)
@@ -326,6 +385,7 @@ class MusicBrainzOriginalTitles(PluginProvider):
             except LOOKUP_ERRORS as error:
                 self.logger.debug("Album lookup skipped: %s", error)
                 continue
+            updates: list[tuple[Item, str]] = []
             for code, releases in matches.items():
                 for album in by_code[code]:
                     title = album_title(
@@ -336,15 +396,33 @@ class MusicBrainzOriginalTitles(PluginProvider):
                         group_id=album.get_external_id(ExternalID.MB_RELEASEGROUP),
                     )
                     if title:
-                        changed += await self._display(album, title)
+                        updates.append((album, title))
+            changed += await self._display_many(updates)
         return changed
 
+    async def _tracks(self, tracks: list[tuple[Track, str]]) -> int:
+        try:
+            matches = await lookup_recordings(self.client, tuple(sorted({c for _, c in tracks})))
+        except LOOKUP_ERRORS as error:
+            self.logger.debug("Track lookup skipped: %s", error)
+            return 0
+        updates: list[tuple[Item, str]] = []
+        for track, code in tracks:
+            try:
+                name = await self._track_name(track, code, matches.get(code, []))
+            except LOOKUP_ERRORS as error:
+                self.logger.debug("Track edition lookup skipped: %s", error)
+                continue
+            if name:
+                updates.append((track, name))
+        return await self._display_many(updates)
+
     async def _track_name(
-        self, provider: MusicbrainzProvider, track: Track, code: str
+        self, track: Track, code: str, candidates: list[dict[str, Any]]
     ) -> str | None:
-        hits = matching_recordings(track.duration, await provider.get_recordings_by_isrc(code))
+        hits = _recordings(code, track.duration, candidates)
         if track.mbid:
-            hits = {key: title for key, title in hits.items() if key == track.mbid}
+            hits = {key: row for key, row in hits.items() if key == track.mbid}
         if len(hits) > 1 and track.album and track.disc_number and track.track_number:
             # A remaster can reuse the original ISRC. Require every matching edition
             # to agree on the recording at the local disc and track position.
@@ -365,26 +443,67 @@ class MusicBrainzOriginalTitles(PluginProvider):
                 if recording not in hits:
                     return None
                 ids.add(recording)
-            hits = {key: title for key, title in hits.items() if key in ids}
+            hits = {key: row for key, row in hits.items() if key in ids}
         if len(hits) != 1:
             return None
-        return japanese_name(next(iter(hits.values())), code.startswith("JP"))
+        return japanese_name(next(iter(hits.values())).get("title") or "", code.startswith("JP"))
+
+    async def _display_many(self, updates: list[tuple[Item, str]]) -> int:
+        """Revalidate and publish a bounded group of items from the same table."""
+        count = 0
+        for batch in batched(updates, 64, strict=False):
+            if len(batch) == 1:
+                count += await self._display(*batch[0])
+                continue
+            kind = batch[0][0].media_type
+            requested = {item.item_id: (item, name) for item, name in batch}
+            controller = self.mass.music.get_controller(kind)
+            table = controller.db_table
+            ids = {int(key) for key in requested}
+            current = {
+                row.item_id: row async for row in self._items(kind, {kind: ids})
+            }
+            params = {}
+            rows = []
+            for key, (item, name) in requested.items():
+                if key not in current or not _unchanged(item, current[key]):
+                    continue
+                i = len(rows)
+                rows.append(f"(:i{i}, :old{i}, :new{i})")
+                params.update({f"i{i}": int(key), f"old{i}": item.name, f"new{i}": name})
+            if not rows:
+                continue
+            # The journal also guards against mapping changes between the read
+            # and the write. Leave concurrent edits for the next sync.
+            guard = _guard(self._journal, table, kind)
+            db = self.mass.music.database
+            async with db.deferred_commit():
+                changed = await db.get_rows_from_query(
+                    f"WITH edits(id, before_name, after_name) AS (VALUES {','.join(rows)}) "
+                    f"UPDATE {table} SET name = edits.after_name FROM edits "
+                    f"WHERE {table}.item_id=edits.id AND {table}.name=edits.before_name "
+                    f"{guard} RETURNING item_id",
+                    params,
+                    limit=0,
+                )
+            ids = {row["item_id"] for row in changed}
+            async for updated in self._items(kind, {kind: ids}):
+                if updated.name == requested[updated.item_id][1]:
+                    self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, updated.uri, updated)
+                    count += 1
+        return count
 
     async def _display(self, item: Item, name: str) -> bool:
         """Change only the display name. Leave search keys, sort keys and mappings alone."""
         controller = self.mass.music.get_controller(item.media_type)
         with suppress(MediaNotFoundError):
             current = await controller.get_library_item(item.item_id)
-            if (
-                current.name != item.name
-                or not eligible(current)
-                or current.external_ids != item.external_ids
-                or current.provider_mappings != item.provider_mappings
-            ):
+            if not _unchanged(item, current):
                 return False
-            # The normal overwrite path also replaces IDs, credits and provider data.
+            guard = _guard(getattr(self, "_journal", None), controller.db_table, item.media_type)
             await self.mass.music.database.execute_write(
-                f"UPDATE {controller.db_table} SET name = :new WHERE item_id = :id AND name = :old",
+                f"UPDATE {controller.db_table} SET name = :new "
+                f"WHERE item_id = :id AND name = :old {guard}",
                 {"new": name, "id": int(item.item_id), "old": item.name},
             )
             updated = await controller.get_library_item(item.item_id)
@@ -392,3 +511,22 @@ class MusicBrainzOriginalTitles(PluginProvider):
                 self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, updated.uri, updated)
                 return True
         return False
+
+
+def _guard(journal: LibraryChanges | None, table: str, kind: MediaType) -> str:
+    if journal is None:
+        return ""
+    return (
+        f"AND NOT EXISTS (SELECT 1 FROM temp.{journal.table} j "
+        f"WHERE j.kind='{kind.value}' AND j.item_id={table}.item_id)"
+    )
+
+
+def _unchanged(item: Item, current: Item) -> bool:
+    return (
+        current.name == item.name
+        and eligible(current)
+        and current.external_ids == item.external_ids
+        and current.provider_mappings == item.provider_mappings
+        and (not isinstance(item, Track) or current.duration == item.duration)
+    )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import re
+from collections import defaultdict
 from collections.abc import Iterator, MutableMapping
 from dataclasses import replace
 from functools import wraps
@@ -36,6 +37,7 @@ from .lookups import (
 from .matching import album_title, has_cjk, japanese_name
 from .presentation import APPLE, DisplayNames, Pending, media_key
 from .tracks import display_tracks
+from .work import PAGE_SIZE, DisplayWork
 
 if TYPE_CHECKING:
     import logging
@@ -43,6 +45,7 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
     from music_assistant.providers.musicbrainz.api_client import MusicBrainzAPIClient
 
+DISPLAY_WAIT = 0.1
 MEDIA_READS = {Scope.LIBRARY_READ, Scope.PLAYERS_READ, Scope.QUEUES_READ}
 
 
@@ -132,6 +135,7 @@ class CatalogDisplay:
         self.client = client
         self.logger = logger
         self.names = DisplayNames(mass)
+        self.work = DisplayWork(self)
         self.live: LiveDisplay | None = None
         self._commands: DisplayCommands | None = None
 
@@ -147,6 +151,7 @@ class CatalogDisplay:
         self.logger.info("Apple Music display active on media read responses")
 
     def uninstall(self) -> None:
+        self.work.close()
         if self.live:
             self.live.uninstall()
             self.live = None
@@ -161,14 +166,14 @@ class CatalogDisplay:
             @wraps(handler.target)
             async def stream(*args: Any, **kwargs: Any):
                 # Preserve the playlist generator and cap memory independently of its length.
-                remaining = 13.0
+                remaining = DISPLAY_WAIT
                 loop = asyncio.get_running_loop()
                 batch = []
                 async for item in handler.target(*args, **kwargs):
                     batch.append(item)
                     # Buffer only music rows. Other streams (such as podcast
                     # episodes) must be able to yield their first item immediately.
-                    if len(batch) < 96 and isinstance(item, (Track, Album, Artist, ItemMapping)):
+                    if len(batch) < PAGE_SIZE and isinstance(item, (Track, Album, Artist, ItemMapping)):
                         continue
                     start = loop.time()
                     page = await self.format(batch, budget=remaining)
@@ -206,44 +211,76 @@ class CatalogDisplay:
 
         return display
 
+    async def _render(self, result: Any, pending: Pending | None) -> Any:
+        # MA 2.11 returns ordinary paged lists, including for playlists.
+        if not isinstance(result, (list, tuple)) or len(result) <= PAGE_SIZE:
+            return self.names.render(result, pending)
+        rows = []
+        changed = False
+        for batch in batched(result, PAGE_SIZE):
+            shown = self.names.render(batch, pending)
+            changed |= shown is not batch
+            rows.extend(shown)
+            await asyncio.sleep(0)
+        return type(result)(rows) if changed else result
+
     async def format(
         self,
         result: Any,
         artist_id: str | None = None,
         *,
-        budget: float = 13.0,
+        budget: float = DISPLAY_WAIT,
     ) -> Any:
+        loop = asyncio.get_running_loop()
+        start = loop.time()
         pending: Pending = {}
+        revision = self.names.revision
         try:
-            display = self.names.render(result, pending if budget > 0 else None)
-        except Exception:
-            self.logger.warning("Unable to format catalog result", exc_info=True)
-            return result
-        if not pending:
+            display = await self._render(result, pending)
+            if not pending:
+                return display
+            jobs = self.work.submit(pending, artist_id)
+            remaining = budget - (loop.time() - start)
+            if jobs and remaining > 0:
+                # The worker owns the lookup. Neither a slow mirror nor a
+                # disconnected reader may cancel or hold up another reader.
+                _, unfinished = await asyncio.wait(jobs, timeout=remaining)
+                self.work.stats["deferred_reads"] += bool(unfinished)
+            if revision != self.names.revision:
+                return await self._render(result, None)
             return display
-        return await self.resolve(result, pending, artist_id, budget)
-
-    async def resolve(
-        self, result: Any, pending: Pending, artist_id: str | None = None, budget: float = 13.0
-    ) -> Any:
-        try:
-            async with asyncio.timeout(budget):
-                await self.prepare(pending, artist_id)
-        except LOOKUP_ERRORS as error:
-            self.logger.debug("Partial MusicBrainz display lookup: %s", error)
-        except Exception:
-            self.logger.warning("Unable to resolve catalog names", exc_info=True)
-        try:
-            return self.names.render(result)
         except Exception:
             self.logger.warning("Unable to format catalog result", exc_info=True)
             return result
+        finally:
+            stats = self.work.stats
+            stats["reads"] += 1
+            if stats["reads"] % 250 == 0:
+                self.logger.debug(
+                    "Display work %s, pending %d, evidence %s",
+                    dict(stats), len(self.work.jobs), getattr(self.client, "stats", {}),
+                )
+
+    async def _history(self, item: ItemMapping) -> Track | None:
+        # Compact history entries can be expanded from MA's Apple cache only.
+        provider = self.mass.get_provider(item.provider)
+        if provider and provider.domain == APPLE:
+            cached = await self.mass.cache.get(
+                key=f"get_track.{item.item_id}",
+                provider=provider.instance_id,
+                base_class=Track,
+            )
+            if cached and media_key(cached) == media_key(item):
+                return cached
+        self.names.remember(media_key(item), None, compact=True)
+        return None
 
     async def prepare(self, pending: Pending, artist_id: str | None = None) -> None:
         tracks = {}
         albums = {}
         artists = {}
         album_refs = {}
+        history = []
         for identity, item in pending.items():
             if isinstance(item, Track):
                 tracks[item.item_id] = item
@@ -254,48 +291,58 @@ class CatalogDisplay:
             elif item.media_type == MediaType.ALBUM:
                 album_refs[identity[2]] = item
             elif item.media_type == MediaType.TRACK and not has_cjk(item.name):
-                # Play history often contains just an Apple ID. Use only data already
-                # cached by MA instead of issuing a separate Apple request per entry.
-                provider = self.mass.get_provider(item.provider)
-                if provider and provider.domain == APPLE:
-                    cached = await self.mass.cache.get(
-                        key=f"get_track.{item.item_id}",
-                        provider=provider.instance_id,
-                        base_class=Track,
-                    )
-                    if cached and media_key(cached) == identity:
-                        tracks[item.item_id] = cached
+                history.append(item)
 
-        if not (tracks or albums or artists or album_refs):
-            return
-        album_links = AlbumLinks(self.client, sorted(album_refs))
-        if tracks:
-            rows = list(tracks.values())
-            self._remember_rows(
-                rows, await display_tracks(self.mass, self.client, rows, album_links)
-            )
-        if albums:
+        async def track_rows() -> None:
+            for batch in batched(history, 12):
+                cached = await asyncio.gather(*(self._history(item) for item in batch))
+                for row in cached:
+                    if row:
+                        tracks[row.item_id] = row
+            links = AlbumLinks(self.client, sorted(album_refs))
+            if tracks:
+                rows = list(tracks.values())
+                retry: set[str] = set()
+                shown = await display_tracks(self.mass, self.client, rows, links, retry=retry)
+                self._remember_rows(rows, shown, retry)
+            if album_refs:
+                await self._album_names(
+                    {k: v for k, v in album_refs.items() if k not in albums}, links
+                )
+
+        async def album_rows() -> None:
             rows = list(albums.values())
-            self._remember_rows(rows, await self.decorate(rows, artist_id))
-        if artists:
-            await self._artist_names(artists)
-        if album_refs:
-            await self._album_names(
-                {k: v for k, v in album_refs.items() if k not in albums}, album_links
-            )
+            retry: set[str] = set()
+            shown = await self.decorate(rows, artist_id, retry)
+            self._remember_rows(rows, shown, retry)
 
-    def _remember_rows(self, rows: list, shown: list) -> None:
+        async with asyncio.TaskGroup() as group:
+            if history or tracks or album_refs:
+                group.create_task(track_rows())
+            if albums:
+                group.create_task(album_rows())
+            if artists:
+                group.create_task(self._artist_names(artists))
+
+    def _remember_rows(self, rows: list, shown: list, retry: set[str]) -> None:
         for original, display in zip(rows, shown, strict=True):
             credits = {
                 a.uri: b.name if a.name != b.name else None
                 for a, b in zip(original.artists, display.artists, strict=True)
                 if a.uri and a.uri == b.uri
             }
-            self.names.remember(media_key(original), display.name, credits)
+            self.names.remember(
+                media_key(original), display.name, credits, verified=original.item_id not in retry
+            )
 
     async def _artist_names(self, artists: dict[str, Artist | ItemMapping]) -> None:
         for ids in batched(sorted(artists), 10, strict=False):
-            links = await apple_relations(self.client, ids, "artist") or {}
+            try:
+                links = await apple_relations(self.client, ids, "artist")
+            except LOOKUP_ERRORS:
+                continue
+            if links is None:
+                continue
             for identifier in ids:
                 candidates = links.get(identifier, {})
                 name = None
@@ -310,7 +357,12 @@ class CatalogDisplay:
         # Compact mappings lack barcodes. Batch their exact Apple album links and
         # verify the official release in the barcode results before using its name.
         for ids in batched(sorted(albums), 10, strict=False):
-            links = await album_links.get(ids) or {}
+            try:
+                links = await album_links.get(ids)
+            except LOOKUP_ERRORS:
+                continue
+            if links is None:
+                continue
             releases = {k: next(iter(v.values())) for k, v in links.items() if len(v) == 1}
             codes = sorted(
                 {
@@ -319,7 +371,10 @@ class CatalogDisplay:
                     if r.get("barcode") and is_valid_barcode(r["barcode"])
                 }
             )
-            hits = await lookup_releases(self.client, tuple(codes), compact=True) if codes else {}
+            try:
+                hits = await lookup_releases(self.client, tuple(codes), compact=True) if codes else {}
+            except LOOKUP_ERRORS:
+                continue
             official = {
                 r["id"]: r
                 for group in hits.values()
@@ -334,42 +389,72 @@ class CatalogDisplay:
                 if release and (not item.mbid or item.mbid == release["id"]):
                     language = (release.get("text-representation") or {}).get("language")
                     name = japanese_name(release.get("title", ""), language == "jpn")
-                self.names.remember((APPLE, MediaType.ALBUM, identifier), name)
+                self.names.remember((APPLE, MediaType.ALBUM, identifier), name, compact=True)
 
-    async def _editions(self, albums: list[Album], resolved: dict[str, list[Release]]) -> None:
+    async def _editions(
+        self, albums: list[Album], resolved: dict[str, list[Release]], retry: set[str]
+    ) -> None:
         codes = {a.item_id: one_id(a, ExternalID.BARCODE) for a in albums}
-        valid = sorted({code for code in codes.values() if code and is_valid_barcode(code)})
+        by_code = defaultdict(list)
+        for key, code in codes.items():
+            if code and is_valid_barcode(code):
+                by_code[code].append(key)
         hits: dict[str, list[Release]] = {}
-        for batch in batched(valid, 32, strict=False):
-            hits.update(await lookup_releases(self.client, batch, compact=True))
-            for key, code in codes.items():
-                if code in batch and (editions := official_editions(hits.get(code, []))):
-                    resolved[key] = editions
+        for batch in batched(sorted(by_code), 32):
+            try:
+                hits.update(await lookup_releases(self.client, batch, compact=True))
+            except LOOKUP_ERRORS:
+                retry.update(key for code in batch for key in by_code[code])
+                continue
+            for code in batch:
+                if editions := official_editions(hits.get(code, [])):
+                    for key in by_code[code]:
+                        resolved[key] = editions
 
         # A digital edition may use a different barcode. Require one active
         # MusicBrainz relation to the exact numeric Apple album ID.
-        for ids in batched(sorted(codes.keys() - resolved.keys()), 10, strict=False):
-            links = await apple_relations(self.client, ids, "album") or {}
+        details = {}
+        for ids in batched(sorted(codes.keys() - resolved.keys() - retry), 10):
+            try:
+                links = await apple_relations(self.client, ids, "album")
+            except LOOKUP_ERRORS:
+                links = None
+            if links is None:
+                retry.update(ids)
+                continue
             for key, candidates in links.items():
                 if len(candidates) != 1:
                     continue
                 rid, linked = next(iter(candidates.items()))
                 exact = [r for r in hits.get(codes[key], []) if r.get("id") == rid]
                 if not exact and has_cjk(linked["title"]):
-                    record = await self.client.get_data(
-                        f"release/{rid}?inc=release-groups+artist-credits"
-                    )
-                    if record and record.get("id") == rid:
-                        exact = [record]
+                    if rid not in details:
+                        try:
+                            details[rid] = await self.client.get_data(
+                                f"release/{rid}?inc=release-groups+artist-credits"
+                            )
+                        except LOOKUP_ERRORS:
+                            details[rid] = None
+                    record = details[rid]
+                    if not record or record.get("id") != rid:
+                        retry.add(key)
+                        continue
+                    exact = [record]
                 if editions := official_editions(exact):
                     resolved[key] = editions
 
-    async def decorate(self, rows: list[Album], artist_id: str | None) -> list[Album]:
+    async def decorate(
+        self, rows: list[Album], artist_id: str | None, retry: set[str]
+    ) -> list[Album]:
         items = [a for a in rows if apple_item(a, Album)]
         if not artist_id and len(items) == 1 and len(items[0].artists) == 1:
             artist_id = items[0].artists[0].item_id
         artist_id = artist_id if artist_id and artist_id.isdecimal() else None
-        library_titles: dict[str, str] = {}
+        library_titles = {
+            a.item_id: title
+            for a in items
+            if (title := self.names.library.get((APPLE, MediaType.ALBUM, a.item_id)))
+        }
         mbid = artist_name = original = None
         if artist_id:
             artists = self.mass.music.artists
@@ -378,38 +463,39 @@ class CatalogDisplay:
                 mbid, original = artist.mbid, artist.sort_name
                 if has_cjk(artist.name):
                     artist_name = artist.name
-                for local in await artists.get_library_artist_albums(artist.item_id):
-                    if has_cjk(local.name):
-                        for mapping in local.provider_mappings:
-                            if mapping.provider_domain == "apple_music":
-                                library_titles[mapping.item_id] = local.name
+                if not self.names.index_ready:
+                    for local in await artists.get_library_artist_albums(artist.item_id):
+                        if has_cjk(local.name):
+                            for mapping in local.provider_mappings:
+                                if mapping.provider_domain == APPLE:
+                                    library_titles[mapping.item_id] = local.name
 
         resolved: dict[str, list[Release]] = {}
-        try:
-            # Allow one full ten-second MusicBrainz throttle window during a library scan.
-            async with asyncio.timeout(13):
-                if artist_id and not artist_name:
-                    links = await apple_relations(self.client, (artist_id,), "artist") or {}
-                    candidates = links.get(artist_id, {})
-                    if len(candidates) == 1:
-                        info = next(iter(candidates.values()))
-                        if not mbid or mbid == info["id"]:
-                            mbid = info["id"]
-                            artist_name = japanese_name(info["name"], info.get("country") == "JP")
-                pending = [
-                    a
-                    for a in items
-                    if (a.item_id not in library_titles and not has_cjk(a.name))
-                    or (
-                        artist_name
-                        and len(a.artists) == 1
-                        and not has_cjk(a.artists[0].name)
-                        and a.artists[0].name != original
-                    )
-                ]
-                await self._editions(pending, resolved)
-        except LOOKUP_ERRORS as error:
-            self.logger.debug("Partial MusicBrainz discography lookup: %s", error)
+        if artist_id and not artist_name:
+            try:
+                links = await apple_relations(self.client, (artist_id,), "artist")
+            except LOOKUP_ERRORS:
+                links = None
+            if links is None:
+                retry.update(a.item_id for a in items)
+            candidates = (links or {}).get(artist_id, {})
+            if len(candidates) == 1:
+                info = next(iter(candidates.values()))
+                if not mbid or mbid == info["id"]:
+                    mbid = info["id"]
+                    artist_name = japanese_name(info["name"], info.get("country") == "JP")
+        pending = [
+            a
+            for a in items
+            if (a.item_id not in library_titles and not has_cjk(a.name))
+            or (
+                artist_name
+                and len(a.artists) == 1
+                and not has_cjk(a.artists[0].name)
+                and a.artists[0].name != original
+            )
+        ]
+        await self._editions(pending, resolved, retry)
 
         # Apple often supplies the artist as a text-only ItemMapping. Learn its
         # spelling from an exact solo credit, never from a guest appearance.
@@ -470,5 +556,8 @@ class CatalogDisplay:
                     and (not artist.mbid or artist.mbid == source["id"])
                 ):
                     display_artists = UniqueList([replace(artist, name=original_name)])
-            output.append(replace(album, name=name, artists=display_artists))
+            output.append(
+                album if name == album.name and display_artists is album.artists
+                else replace(album, name=name, artists=display_artists)
+            )
         return output

@@ -1,0 +1,180 @@
+"""Offline concurrency and evidence lifecycle checks across catalog and scan requests."""
+
+import asyncio
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+from music_assistant.providers.musicbrainz_original_titles import evidence
+from music_assistant.providers.musicbrainz_original_titles.evidence import EvidenceClient
+from music_assistant.providers.musicbrainz_original_titles.lookups import (
+    apple_relations,
+    lookup_artists,
+    lookup_recordings,
+    lookup_releases,
+)
+
+from test_display import release
+from test_tracks import CODE, OTHER, recording, results
+
+
+class Cache:
+    def __init__(self):
+        self.rows = {}
+        self.reads = 0
+
+    async def get_all(self, *, provider):
+        self.reads += 1
+        return self.rows.copy()
+
+    async def set(self, *, key, data, expiration, provider):
+        self.rows[key] = data
+
+
+class EvidenceTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.mass = SimpleNamespace(cache=Cache())
+        self.raw = SimpleNamespace(get_data=AsyncMock(return_value=results()), logger=Mock())
+        self.client = self.new_client()
+
+    def new_client(self):
+        client = EvidenceClient(self.raw, self.mass)
+        self.addCleanup(client.close)
+        return client
+
+    async def test_overlapping_lists_send_each_code_once_and_reuse_new_subsets(self):
+        codes = tuple(f"JPABC24{i:05d}" for i in range(25))
+        a, b = await asyncio.gather(
+            lookup_recordings(self.client, codes[:24]),
+            lookup_recordings(self.client, codes[1:]),
+        )
+        self.assertEqual(a, {code: [] for code in codes[:24]})
+        self.assertEqual(b, {code: [] for code in codes[1:]})
+        await lookup_recordings(self.client, codes[::2])
+        calls = self.raw.get_data.await_args_list
+        self.assertEqual(len(calls), 2)
+        terms = [term for call in calls for term in call.kwargs["query"].split(" OR ")]
+        self.assertCountEqual(terms, [f"isrc:{code}" for code in codes])
+        self.assertEqual(self.mass.cache.reads, 1)
+        self.assertEqual(self.client.stats["shared"], 23)
+
+    async def test_merge_disjoint_and_retain_multiple_candidates_per_isrc(self):
+        shared = recording(isrcs=[CODE, OTHER], releases=[{"title": "unused"}])
+        self.raw.get_data.return_value = results(shared, recording(id="extra"))
+        a, b = await asyncio.gather(
+            lookup_recordings(self.client, (CODE,)),
+            lookup_recordings(self.client, (OTHER,)),
+        )
+        self.raw.get_data.assert_awaited_once()
+        self.assertEqual(len(a[CODE]), 2)
+        self.assertNotIn("releases", a[CODE][0])
+        self.assertEqual(b[OTHER], a[CODE][:1])
+        self.assertEqual(b, await lookup_recordings(self.new_client(), (OTHER,)))
+        self.raw.get_data.assert_awaited_once()
+
+    async def test_restart_expiry_uses_original_observation_time(self):
+        self.raw.get_data.return_value = results(recording())
+        with patch.object(evidence, "time", return_value=10000):
+            await lookup_recordings(self.client, (CODE, OTHER))
+        with patch.object(evidence, "time", return_value=13599):
+            await lookup_recordings(self.new_client(), (CODE, OTHER))
+            self.raw.get_data.assert_awaited_once()
+        with patch.object(evidence, "time", return_value=13601):
+            self.raw.get_data.return_value = results()
+            await lookup_recordings(self.new_client(), (CODE, OTHER))
+            self.raw.get_data.assert_awaited_with("recording", query=f"isrc:{OTHER}", limit="100")
+        self.assertEqual(self.raw.get_data.await_count, 2)
+
+    async def test_unrelated_or_truncated_response_cannot_create_negative_evidence(self):
+        for response in (None, results(recording(OTHER)), dict(results(recording()), count=101)):
+            with self.assertRaises(ValueError):
+                self.raw.get_data.return_value = response
+                await lookup_recordings(self.new_client(), (CODE,))
+        self.assertFalse(self.mass.cache.rows)
+
+    async def test_split_overflow_but_cap_recursion(self):
+        self.raw.get_data.side_effect = [
+            dict(results(recording()), count=101),
+            results(recording()),
+            results(recording(OTHER, id="other")),
+        ]
+        rows = await lookup_recordings(self.client, (CODE, OTHER))
+        self.assertEqual(rows[CODE], [recording()])
+        self.assertEqual(rows[OTHER], [recording(OTHER, id="other")])
+        self.raw.get_data.reset_mock(side_effect=True)
+        self.raw.get_data.return_value = dict(results(), count=101)
+        with self.assertRaises(ValueError):
+            await lookup_recordings(self.client, tuple(f"JPABC24{i:05d}" for i in range(20)))
+        self.assertLessEqual(self.raw.get_data.await_count, 7)
+
+    async def test_temporary_failure_cools_down_then_retries(self):
+        self.raw.get_data.side_effect = [TimeoutError, TimeoutError, results(recording())]
+        with patch.object(evidence, "monotonic", side_effect=[10, 11, 16, 16, 24, 27]):
+            for _ in range(4):
+                with self.assertRaises(TimeoutError):
+                    await lookup_recordings(self.client, (CODE,))
+            self.assertEqual(self.raw.get_data.await_count, 2)
+            self.assertFalse(self.mass.cache.rows)
+            self.assertEqual((await lookup_recordings(self.client, (CODE,)))[CODE], [recording()])
+
+    async def test_detail_cooldown_does_not_hide_other_editions(self):
+        self.raw.get_data.side_effect = [TimeoutError, {"id": "other"}]
+        for _ in range(2):
+            with self.assertRaises(TimeoutError):
+                await self.client.get_data("release/one")
+        self.assertEqual(await self.client.get_data("release/other"), {"id": "other"})
+        self.assertEqual(self.raw.get_data.await_count, 2)
+
+    async def test_cancelled_observer_and_unload(self):
+        started = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def hold(*args, **kwargs):
+            started.set()
+            await resume.wait()
+            return results()
+
+        self.raw.get_data.side_effect = hold
+        first = asyncio.create_task(lookup_recordings(self.client, (CODE,)))
+        await started.wait()
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        resume.set()
+        self.assertEqual(await lookup_recordings(self.client, (CODE,)), {CODE: []})
+        self.raw.get_data.assert_awaited_once()
+        started.clear()
+        resume.clear()
+        next_read = asyncio.create_task(lookup_recordings(self.client, (OTHER,)))
+        await started.wait()
+        self.client.close()
+        with self.assertRaises(asyncio.CancelledError):
+            await next_read
+        self.assertFalse(self.client._inflight)
+
+    async def test_per_type_and_barcode_canonicalization(self):
+        self.raw.get_data.side_effect = [
+            {"urls": []},
+            {"urls": []},
+            {"offset": 0, "count": 1, "artists": [{"id": "ab", "name": "名前"}]},
+            {"offset": 0, "count": 1, "releases": [release()]},
+        ]
+        await apple_relations(self.client, ("1", "2"), "artist")
+        await apple_relations(self.client, ("1",), "artist")
+        await apple_relations(self.client, ("1",), "album")
+        self.assertEqual((await lookup_artists(self.client, ("ab", "cd")))["ab"]["name"], "名前")
+        await lookup_releases(self.client, ("602475356509",))
+        self.assertEqual(
+            await lookup_releases(self.client, ("00602475356509",), compact=True),
+            {"00602475356509": [release()]},
+        )
+        self.assertEqual(self.raw.get_data.await_count, 4)
+
+    async def test_bounded_disk_cache_and_memory(self):
+        with patch.object(evidence, "_SLOTS", 2), patch.object(evidence, "_CAPACITY", 2):
+            for i in range(5):
+                await lookup_recordings(self.client, (f"JPABC24{i:05d}",))
+            self.assertEqual(len(self.mass.cache.rows), 2)
+            self.assertEqual(len(self.client._values), 2)
+            await lookup_recordings(self.new_client(), ("JPABC2400004", "JPABC2400003"))
+            self.assertEqual(self.raw.get_data.await_count, 5)
