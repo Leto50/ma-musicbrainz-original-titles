@@ -35,13 +35,14 @@ class EvidenceClient:
         self._slots = 0
         self._loaded = self._cache is None
         self._lock = asyncio.Lock()
-        self._gate = asyncio.Semaphore(4)
         self._values: OrderedDict[Key, tuple[float, Any]] = OrderedDict()
         self._failures: OrderedDict[Key, tuple[float, float]] = OrderedDict()
         self._pending: dict[str, list[str]] = {}
         self._inflight: dict[Key, asyncio.Future] = {}
         self._tasks: set[asyncio.Task] = set()
         self._closed = False
+        # Lookups that returned without some identifiers. Lets a scan retry soon.
+        self.incomplete = 0
         self.stats: Counter[str] = Counter()
 
     def close(self) -> None:
@@ -94,12 +95,10 @@ class EvidenceClient:
         except Exception:
             self.logger.debug("Could not persist MusicBrainz evidence", exc_info=True)
 
-    def _check(self, key: Key) -> None:
+    def _cooling(self, key: Key) -> bool:
         if self._closed:
             raise asyncio.CancelledError
-        if key in self._failures and self._failures[key][0] > monotonic():
-            self.stats["cooldown"] += 1
-            raise TimeoutError("MusicBrainz lookup cooling down")
+        return key in self._failures and self._failures[key][0] > monotonic()
 
     def _failed(self, key: Key, error: Exception) -> None:
         _, previous = self._failures.get(key, (0, 0))
@@ -115,54 +114,69 @@ class EvidenceClient:
     async def get_data(self, endpoint: str, **params: str) -> Any:
         """For single-edition details MA already caches and joins identical calls."""
         key = ("detail", repr((endpoint, sorted(params.items()))))
-        self._check(key)
-        async with self._gate:
-            self._check(key)
-            try:
-                result = await self.client.get_data(endpoint, **params)
-            except Exception as error:
-                self._failed(key, error)
-                self.stats["failures"] += 1
-                raise
-            self._failures.pop(key, None)
-            return result
+        if self._cooling(key):
+            self.stats["cooldown"] += 1
+            raise TimeoutError("MusicBrainz lookup cooling down")
+        try:
+            result = await self.client.get_data(endpoint, **params)
+        except Exception as error:
+            self._failed(key, error)
+            self.stats["failures"] += 1
+            raise
+        self._failures.pop(key, None)
+        return result
 
     async def lookup(
         self, kind: str, identifiers: tuple[str, ...], limit: int, fetch: Fetch
     ) -> dict[str, Any]:
-        """Join in-flight keys, then schedule just the missing identifiers."""
+        """Join in-flight keys, then schedule just the missing identifiers.
+
+        Return what is known. An identifier that failed or is cooling down is
+        omitted: callers must treat an absent key as unknown, never as a miss.
+        One failing identifier never fails the others.
+        """
+        if self._closed:
+            raise asyncio.CancelledError
         if not self._loaded:
             await self._restore()
-        keys = tuple(dict.fromkeys(identifiers))
-        for identifier in keys:
-            self._check((kind, identifier))
-
         rows = {}
         waiting = {}
-        for identifier in keys:
+        for identifier in dict.fromkeys(identifiers):
             key = kind, identifier
             if (entry := self._values.get(key)) and entry[0] > time():
                 self.stats["hits"] += 1
                 self._values.move_to_end(key)
                 rows[identifier] = entry[1]
                 continue
-            if key not in self._inflight:
+            if key in self._inflight:
+                self.stats["shared"] += 1
+            elif self._cooling(key):
+                self.stats["cooldown"] += 1
+                self.incomplete += 1
+                continue
+            else:
                 self._inflight[key] = asyncio.get_running_loop().create_future()
-                if kind not in self._pending:
-                    self._pending[kind] = []
+                queued = self._pending.setdefault(kind, [])
+                queued.append(identifier)
+                if len(queued) == 1:
                     task = asyncio.create_task(self._flush(kind, limit, fetch))
                     self._tasks.add(task)
                     task.add_done_callback(self._tasks.discard)
-                self._pending[kind].append(identifier)
-            else:
-                self.stats["shared"] += 1
             waiting[identifier] = self._inflight[key]
 
         if waiting:
             self.stats["peak"] = max(self.stats["peak"], len(self._inflight))
             # A skipped track or disconnected client must not cancel others' work.
-            values = await asyncio.gather(*(asyncio.shield(f) for f in waiting.values()))
-            rows.update(zip(waiting, values, strict=True))
+            values = await asyncio.gather(
+                *(asyncio.shield(f) for f in waiting.values()), return_exceptions=True
+            )
+            for identifier, value in zip(waiting, values, strict=True):
+                if isinstance(value, asyncio.CancelledError):
+                    raise value  # Only close() cancels a shared lookup.
+                if isinstance(value, BaseException):
+                    self.incomplete += 1
+                else:
+                    rows[identifier] = value
         return rows
 
     async def _flush(self, kind: str, limit: int, fetch: Fetch) -> None:
@@ -170,23 +184,27 @@ class EvidenceClient:
         keys = sorted(self._pending.pop(kind))
         for ids in batched(keys, limit, strict=False):
             try:
-                async with self._gate:
-                    self.stats["batches"] += 1
-                    rows = await fetch(ids)
-                created = time()
-                self._remember(kind, created, rows)
-                await self._save(kind, created, rows)
+                self.stats["batches"] += 1
+                rows = await fetch(ids)
+                if rows:
+                    created = time()
+                    self._remember(kind, created, rows)
+                    await self._save(kind, created, rows)
             except Exception as error:
                 self.stats["failures"] += 1
-                for identifier in ids:
-                    key = kind, identifier
-                    self._failed(key, error)
-                    future = self._inflight.pop(key)
-                    future.set_exception(error)
-                    # The last consumer may already have gone away.
-                    future.exception()
-                continue
+                rows, failure = {}, error
+            else:
+                # A fetch omits identifiers it could not settle, such as an
+                # overflowing search. Only those cool down.
+                failure = ValueError("MusicBrainz lookup left identifier unresolved")
             for identifier in ids:
                 key = kind, identifier
-                self._failures.pop(key, None)
-                self._inflight.pop(key).set_result(rows.get(identifier))
+                future = self._inflight.pop(key)
+                if identifier in rows:
+                    self._failures.pop(key, None)
+                    future.set_result(rows[identifier])
+                else:
+                    self._failed(key, failure)
+                    future.set_exception(failure)
+                    # The last consumer may already have gone away.
+                    future.exception()

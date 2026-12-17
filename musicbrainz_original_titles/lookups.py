@@ -38,15 +38,26 @@ def one_id(item: Item, kind: ExternalID) -> str | None:
 
 type Client = MusicBrainzAPIClient | EvidenceClient
 
+# Requests allowed per batch to isolate identifiers with more than 100 results.
+SEARCH_BUDGET = 12
+
 
 async def _search(
     client: MusicBrainzAPIClient,
     entity: str,
     field: str,
     terms: tuple[str, ...],
-    depth: int = 0,
-) -> list[dict[str, Any]]:
-    """Only split a confirmed overflow. Never accept a partially ranked result."""
+    budget: list[int] | None = None,
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Return complete rows and the terms left unresolved by an overflow.
+
+    Only split a confirmed overflow. Never accept a partially ranked result.
+    """
+    if budget is None:
+        budget = [SEARCH_BUDGET]
+    if budget[0] <= 0:
+        return [], set(terms)
+    budget[0] -= 1
     query = " OR ".join(f"{field}:{term}" for term in terms)
     try:
         result = await client.get_data(entity, query=query, limit="100")
@@ -61,16 +72,19 @@ async def _search(
         if not isinstance(rows, list) or not isinstance(count, int) or count < len(rows):
             raise ValueError("Invalid MusicBrainz search result count")
         if count == len(rows):
-            return rows
+            return rows, set()
 
-    # At most seven requests, even for pathological popular identifiers.
+    # Bisect until the overflowing identifier is isolated, within a fixed
+    # request budget even for pathological popular identifiers.
     middle = len(terms) // 2
-    if not middle or depth >= 2:
-        raise ValueError("MusicBrainz result set exceeds the lookup budget")
-    left = await _search(client, entity, field, terms[:middle], depth + 1)
-    right = await _search(client, entity, field, terms[middle:], depth + 1)
+    if not middle or budget[0] < 2:
+        # Leave these terms unresolved. Never let them fail their batch-mates.
+        return [], set(terms)
+    left, missed_left = await _search(client, entity, field, terms[:middle], budget)
+    right, missed_right = await _search(client, entity, field, terms[middle:], budget)
     # A recording can have ISRCs in both halves. Preserve all distinct candidates.
-    return list({row["id"]: row for row in left + right}.values())
+    rows = list({row["id"]: row for row in left + right}.values())
+    return rows, missed_left | missed_right
 
 
 def _pick(data: dict, *fields: str) -> dict:
@@ -103,14 +117,15 @@ async def lookup_recordings(
 
     async def fetch(ids: tuple[str, ...]) -> dict[str, list[dict[str, Any]]]:
         grouped: dict[str, list[dict[str, Any]]] = {code: [] for code in ids}
-        for recording in await _search(raw, "recording", "isrc", ids):
+        rows, missed = await _search(raw, "recording", "isrc", ids)
+        for recording in rows:
             matching = grouped.keys() & (recording.get("isrcs") or [])
             if not matching or not recording.get("id"):
                 raise ValueError("Unrelated MusicBrainz recording")
             candidate = _candidate(recording)
             for code in matching:
                 grouped[code].append(candidate)
-        return grouped
+        return {code: rows for code, rows in grouped.items() if code not in missed}
 
     if isinstance(client, EvidenceClient):
         return await client.lookup("isrc", codes, 24, fetch)
@@ -125,18 +140,18 @@ async def lookup_artists(client: Client, mbids: tuple[str, ...]) -> dict[str, di
         if not all(re.fullmatch(r"[a-zA-Z0-9-]+", key) for key in ids):
             raise ValueError("Invalid artist identifier")
         matches = {key: {} for key in ids}
-        for artist in await _search(raw, "artist", "arid", ids):
+        rows, missed = await _search(raw, "artist", "arid", ids)
+        for artist in rows:
             key = artist.get("id")
             if key not in matches or matches[key] or not artist.get("name"):
                 raise ValueError("Unrelated or ambiguous MusicBrainz artist")
             matches[key] = _pick(artist, "id", "name", "country")
-        return matches
+        return {key: row for key, row in matches.items() if key not in missed}
 
+    # An empty dict is a confirmed miss. An absent key is unknown.
     if isinstance(client, EvidenceClient):
-        rows = await client.lookup("arid", mbids, 24, fetch)
-    else:
-        rows = await fetch(mbids)
-    return {key: row for key, row in rows.items() if row}
+        return await client.lookup("arid", mbids, 24, fetch)
+    return await fetch(mbids)
 
 
 async def lookup_releases(
@@ -154,23 +169,29 @@ async def lookup_releases(
         }
         terms = ids if compact else tuple(sorted(variants))
         matches: dict[str, list[Release]] = {code: [] for code in ids}
-        for release in await _search(raw, "release", "barcode", terms):
+        rows, missed = await _search(raw, "release", "barcode", terms)
+        for release in rows:
             value = release.get("barcode")
             if not value or value not in variants or not release.get("id"):
                 raise ValueError("Unrelated MusicBrainz release")
             key = normalize_external_id(ExternalID.BARCODE, value)
             matches[key].append(_candidate(release))
-        return matches
+        return {
+            code: rows
+            for code, rows in matches.items()
+            if not missed & {code, *external_id_lookup_values(ExternalID.BARCODE, code)}
+        }
 
+    # An empty list is a confirmed miss. An absent key is unknown. Compact
+    # searches send only GTIN-14 terms, so never share their misses.
     ids = tuple(dict.fromkeys(normalize_external_id(ExternalID.BARCODE, v) for v in barcodes))
     if isinstance(client, EvidenceClient):
-        rows = await client.lookup("barcode", ids, 32 if compact else 5, fetch)
-    else:
-        try:
-            rows = await fetch(ids)
-        except ValueError:
-            return {}
-    return {key: row for key, row in rows.items() if row}
+        kind = "barcode" if compact else "barcode_variants"
+        return await client.lookup(kind, ids, 32 if compact else 5, fetch)
+    try:
+        return await fetch(ids)
+    except ValueError:
+        return {}
 
 
 async def apple_relations(
@@ -188,7 +209,10 @@ async def apple_relations(
         entity = "artist" if kind == "artist" else "release"
         endpoint = "url?" + urlencode({"resource": list(requested)}, doseq=True)
         result = await raw.get_data(endpoint, inc=entity + "-rels")
-        if not result or not isinstance(result.get("urls"), list):
+        if result is None:
+            # MA returns None for a 404: MusicBrainz knows none of these URLs.
+            return {key: {} for key in ids}
+        if not isinstance(result.get("urls"), list):
             raise ValueError("Invalid MusicBrainz URL response")
         matches = resource_relations(result, requested, entity)
         return {
@@ -199,14 +223,13 @@ async def apple_relations(
             for key in ids
         }
 
+    # An empty dict is a confirmed miss. An absent key is unknown.
     if isinstance(client, EvidenceClient):
-        rows = await client.lookup("apple_" + kind, keys, 10, fetch)
-    else:
-        try:
-            rows = await fetch(keys)
-        except ValueError:
-            return None
-    return {key: row for key, row in rows.items() if row}
+        return await client.lookup("apple_" + kind, keys, 10, fetch)
+    try:
+        return await fetch(keys)
+    except ValueError:
+        return None
 
 
 class AlbumLinks:
@@ -226,6 +249,9 @@ class AlbumLinks:
             if links is None:
                 return None
             for i in batch:
-                self.pending.pop(i, None)
-                self.results[i] = links.get(i, {})
+                if i in links:
+                    self.pending.pop(i, None)
+                    self.results[i] = links[i]
+            if any(i not in self.results for i in ids):
+                return None  # Unknown links must not read as unlinked editions.
         return {i: self.results[i] for i in ids if self.results.get(i)}

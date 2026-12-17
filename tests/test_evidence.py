@@ -87,9 +87,11 @@ class EvidenceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unrelated_or_truncated_response_cannot_create_negative_evidence(self):
         for response in (None, results(recording(OTHER)), dict(results(recording()), count=101)):
-            with self.assertRaises(ValueError):
-                self.raw.get_data.return_value = response
-                await lookup_recordings(self.new_client(), (CODE,))
+            self.raw.get_data.return_value = response
+            client = self.new_client()
+            # Absent means unknown. An empty list would be a confirmed miss.
+            self.assertEqual(await lookup_recordings(client, (CODE,)), {})
+            self.assertEqual(client.incomplete, 1)
         self.assertFalse(self.mass.cache.rows)
 
     async def test_split_overflow_but_cap_recursion(self):
@@ -103,16 +105,35 @@ class EvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[OTHER], [recording(OTHER, id="other")])
         self.raw.get_data.reset_mock(side_effect=True)
         self.raw.get_data.return_value = dict(results(), count=101)
-        with self.assertRaises(ValueError):
-            await lookup_recordings(self.client, tuple(f"JPABC24{i:05d}" for i in range(20)))
-        self.assertLessEqual(self.raw.get_data.await_count, 7)
+        codes = tuple(f"JPABC24{i:05d}" for i in range(100, 120))
+        self.assertEqual(await lookup_recordings(self.client, codes), {})
+        self.assertLessEqual(self.raw.get_data.await_count, 12)
+
+    async def test_one_overflowing_code_never_fails_its_batch_mates(self):
+        codes = tuple(f"JPABC24{i:05d}" for i in range(24))
+        popular = codes[0]
+
+        async def search(endpoint, query, limit):
+            terms = query.split(" OR ")
+            if f"isrc:{popular}" in terms:
+                return dict(results(), count=101)
+            return results(*(recording(t.removeprefix("isrc:"), id=t) for t in terms))
+
+        self.raw.get_data.side_effect = search
+        rows = await lookup_recordings(self.client, codes)
+        self.assertNotIn(popular, rows)
+        self.assertEqual(set(rows), set(codes[1:]))
+        # The popular code cools down alone. Its former batch-mates stay cached.
+        calls = self.raw.get_data.await_count
+        again = await lookup_recordings(self.client, codes)
+        self.assertEqual(set(again), set(codes[1:]))
+        self.assertEqual(self.raw.get_data.await_count, calls)
 
     async def test_temporary_failure_cools_down_then_retries(self):
         self.raw.get_data.side_effect = [TimeoutError, TimeoutError, results(recording())]
         with patch.object(evidence, "monotonic", side_effect=[10, 11, 16, 16, 24, 27]):
             for _ in range(4):
-                with self.assertRaises(TimeoutError):
-                    await lookup_recordings(self.client, (CODE,))
+                self.assertEqual(await lookup_recordings(self.client, (CODE,)), {})
             self.assertEqual(self.raw.get_data.await_count, 2)
             self.assertFalse(self.mass.cache.rows)
             self.assertEqual((await lookup_recordings(self.client, (CODE,)))[CODE], [recording()])
@@ -163,12 +184,18 @@ class EvidenceTests(unittest.IsolatedAsyncioTestCase):
         await apple_relations(self.client, ("1",), "artist")
         await apple_relations(self.client, ("1",), "album")
         self.assertEqual((await lookup_artists(self.client, ("ab", "cd")))["ab"]["name"], "名前")
-        await lookup_releases(self.client, ("602475356509",))
+        await lookup_releases(self.client, ("602475356509",), compact=True)
         self.assertEqual(
             await lookup_releases(self.client, ("00602475356509",), compact=True),
             {"00602475356509": [release()]},
         )
         self.assertEqual(self.raw.get_data.await_count, 4)
+        # A GTIN-14-only search must not answer for the UPC/EAN variant search.
+        self.raw.get_data.side_effect = [{"offset": 0, "count": 0, "releases": []}]
+        self.assertEqual(
+            await lookup_releases(self.client, ("602475356509",)), {"00602475356509": []}
+        )
+        self.assertIn("barcode:602475356509", self.raw.get_data.await_args.kwargs["query"])
 
     async def test_bounded_disk_cache_and_memory(self):
         with patch.object(evidence, "_SLOTS", 2), patch.object(evidence, "_CAPACITY", 2):
