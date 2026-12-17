@@ -193,6 +193,7 @@ class MusicBrainzOriginalTitles(PluginProvider):
         # If processing fails after consuming a batch, reconcile on the next event.
         deadline = self._next_full
         self._next_full = 0
+        incomplete = _incomplete(self)
         # Request priority was added in Music Assistant 2.11.
         with (
             throttle_retry.request_priority(throttle_retry.RequestPriority.LOW)
@@ -208,6 +209,9 @@ class MusicBrainzOriginalTitles(PluginProvider):
             else:
                 await self._catalog.names.refresh_library(changes)
         self._next_full = monotonic() + 86400 if changes is None else deadline
+        if _incomplete(self) != incomplete:
+            # Some lookups were unavailable. Reconcile them soon, not tomorrow.
+            self._next_full = min(self._next_full, monotonic() + 900)
 
     async def _items(self, kind: MediaType, changes: Changes | None):
         controller = self.mass.music.get_controller(kind)
@@ -326,8 +330,10 @@ class MusicBrainzOriginalTitles(PluginProvider):
             for key in batch:
                 if len(by_apple[key]) != 1:
                     continue
+                if key not in matches:
+                    continue  # Unknown: do not fall back to weaker evidence.
                 artist = by_apple[key][0]
-                candidates = matches.get(key, {})
+                candidates = matches[key]
                 if not candidates:
                     unresolved.add(artist.item_id)
                 elif len(candidates) == 1:
@@ -511,6 +517,10 @@ class MusicBrainzOriginalTitles(PluginProvider):
                 self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, updated.uri, updated)
                 return True
         return False
+
+
+def _incomplete(plugin: MusicBrainzOriginalTitles) -> int:
+    return getattr(getattr(plugin, "client", None), "incomplete", 0)
 
 
 def _guard(journal: LibraryChanges | None, table: str, kind: MediaType) -> str:

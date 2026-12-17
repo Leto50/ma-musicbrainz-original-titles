@@ -13,7 +13,7 @@ from itertools import batched
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from music_assistant.helpers.api import APICommandHandler
-from music_assistant.helpers.external_ids import is_valid_barcode
+from music_assistant.helpers.external_ids import is_valid_barcode, normalize_external_id
 from music_assistant_models.auth import Scope
 from music_assistant_models.enums import ExternalID, MediaType
 from music_assistant_models.media_items import (
@@ -366,7 +366,9 @@ class CatalogDisplay:
             if links is None:
                 continue
             for identifier in ids:
-                candidates = links.get(identifier, {})
+                if identifier not in links:
+                    continue  # Unknown, not a miss. A later read retries.
+                candidates = links[identifier]
                 name = None
                 if len(candidates) == 1:
                     info = next(iter(candidates.values()))
@@ -406,6 +408,11 @@ class CatalogDisplay:
             for identifier in ids:
                 item = albums[identifier]
                 info = releases.get(identifier, {})
+                code = info.get("barcode")
+                if code and is_valid_barcode(code) and (
+                    normalize_external_id(ExternalID.BARCODE, code) not in hits
+                ):
+                    continue  # The barcode search did not settle this edition.
                 release = official.get(info.get("id"))
                 name = None
                 if release and (not item.mbid or item.mbid == release["id"]):
@@ -428,12 +435,16 @@ class CatalogDisplay:
         hits: dict[str, list[Release]] = {}
         for batch in batched(sorted(by_code), 32):
             try:
-                hits.update(await lookup_releases(self.client, batch, compact=True))
+                found = await lookup_releases(self.client, batch, compact=True)
             except LOOKUP_ERRORS:
-                retry.update(key for code in batch for key in by_code[code])
-                continue
+                found = {}
             for code in batch:
-                if editions := official_editions(hits.get(code, [])):
+                normal = normalize_external_id(ExternalID.BARCODE, code)
+                if normal not in found:
+                    retry.update(by_code[code])
+                    continue
+                hits[code] = found[normal]
+                if editions := official_editions(found[normal]):
                     for key in by_code[code]:
                         resolved[key] = editions
             progress()
@@ -449,6 +460,7 @@ class CatalogDisplay:
             if links is None:
                 retry.update(ids)
                 continue
+            retry.update(set(ids) - links.keys())
             for key, candidates in links.items():
                 if len(candidates) != 1:
                     continue
@@ -508,7 +520,7 @@ class CatalogDisplay:
                 links = await apple_relations(self.client, (artist_id,), "artist")
             except LOOKUP_ERRORS:
                 links = None
-            if links is None:
+            if links is None or artist_id not in links:
                 retry.update(a.item_id for a in items)
             candidates = (links or {}).get(artist_id, {})
             if len(candidates) == 1:
