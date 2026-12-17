@@ -6,11 +6,11 @@ import asyncio
 import inspect
 import re
 from collections import defaultdict
-from collections.abc import Iterator, MutableMapping
+from collections.abc import Callable, Iterator, MutableMapping
 from dataclasses import replace
 from functools import wraps
 from itertools import batched
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from music_assistant.helpers.api import APICommandHandler
 from music_assistant.helpers.external_ids import is_valid_barcode
@@ -46,6 +46,14 @@ if TYPE_CHECKING:
     from music_assistant.providers.musicbrainz.api_client import MusicBrainzAPIClient
 
 DISPLAY_WAIT = 0.1
+
+
+class _Discography(NamedTuple):
+    artist_id: str | None
+    mbid: str | None
+    artist_name: str | None
+    original: str | None
+    library_titles: dict[str, str]
 MEDIA_READS = {Scope.LIBRARY_READ, Scope.PLAYERS_READ, Scope.QUEUES_READ}
 
 
@@ -239,12 +247,14 @@ class CatalogDisplay:
             display = await self._render(result, pending)
             if not pending:
                 return display
-            jobs = self.work.submit(pending, artist_id)
+            created: set[asyncio.Future] = set()
+            self.work.submit(pending, artist_id, created=created)
             remaining = budget - (loop.time() - start)
-            if jobs and remaining > 0:
-                # The worker owns the lookup. Neither a slow mirror nor a
-                # disconnected reader may cancel or hold up another reader.
-                _, unfinished = await asyncio.wait(jobs, timeout=remaining)
+            # Give a new lookup a short chance to finish from MA's cache. A lookup
+            # already started by an earlier read is slow by definition: never wait
+            # for it again. Workers own the lookups, so no reader can cancel them.
+            if created and remaining > 0:
+                _, unfinished = await asyncio.wait(created, timeout=remaining)
                 self.work.stats["deferred_reads"] += bool(unfinished)
             if revision != self.names.revision:
                 return await self._render(result, None)
@@ -303,7 +313,9 @@ class CatalogDisplay:
             if tracks:
                 rows = list(tracks.values())
                 retry: set[str] = set()
-                shown = await display_tracks(self.mass, self.client, rows, links, retry=retry)
+                shown = await display_tracks(
+                    self.mass, self.client, rows, links, retry=retry, publish=self._publish_row
+                )
                 self._remember_rows(rows, shown, retry)
             if album_refs:
                 await self._album_names(
@@ -313,7 +325,14 @@ class CatalogDisplay:
         async def album_rows() -> None:
             rows = list(albums.values())
             retry: set[str] = set()
-            shown = await self.decorate(rows, artist_id, retry)
+            unverified = {album.item_id for album in rows}
+
+            def publish(shown: list[Album]) -> None:
+                # Keep found labels if a slow mirror outlasts the job. Without a
+                # complete lookup, an unchanged name is not a confirmed miss.
+                self._remember_rows(rows, shown, unverified)
+
+            shown = await self.decorate(rows, artist_id, retry, publish)
             self._remember_rows(rows, shown, retry)
 
         async with asyncio.TaskGroup() as group:
@@ -323,6 +342,9 @@ class CatalogDisplay:
                 group.create_task(album_rows())
             if artists:
                 group.create_task(self._artist_names(artists))
+
+    def _publish_row(self, original: Track, shown: Track) -> None:
+        self._remember_rows([original], [shown], {original.item_id})
 
     def _remember_rows(self, rows: list, shown: list, retry: set[str]) -> None:
         for original, display in zip(rows, shown, strict=True):
@@ -392,7 +414,11 @@ class CatalogDisplay:
                 self.names.remember((APPLE, MediaType.ALBUM, identifier), name, compact=True)
 
     async def _editions(
-        self, albums: list[Album], resolved: dict[str, list[Release]], retry: set[str]
+        self,
+        albums: list[Album],
+        resolved: dict[str, list[Release]],
+        retry: set[str],
+        progress: Callable[[], None] = lambda: None,
     ) -> None:
         codes = {a.item_id: one_id(a, ExternalID.BARCODE) for a in albums}
         by_code = defaultdict(list)
@@ -410,6 +436,7 @@ class CatalogDisplay:
                 if editions := official_editions(hits.get(code, [])):
                     for key in by_code[code]:
                         resolved[key] = editions
+            progress()
 
         # A digital edition may use a different barcode. Require one active
         # MusicBrainz relation to the exact numeric Apple album ID.
@@ -442,9 +469,14 @@ class CatalogDisplay:
                     exact = [record]
                 if editions := official_editions(exact):
                     resolved[key] = editions
+            progress()
 
     async def decorate(
-        self, rows: list[Album], artist_id: str | None, retry: set[str]
+        self,
+        rows: list[Album],
+        artist_id: str | None,
+        retry: set[str],
+        publish: Callable[[list[Album]], None] | None = None,
     ) -> list[Album]:
         items = [a for a in rows if apple_item(a, Album)]
         if not artist_id and len(items) == 1 and len(items[0].artists) == 1:
@@ -495,7 +527,26 @@ class CatalogDisplay:
                 and a.artists[0].name != original
             )
         ]
-        await self._editions(pending, resolved, retry)
+        context = _Discography(artist_id, mbid, artist_name, original, library_titles)
+
+        def progress() -> None:
+            if publish:
+                publish(self._compose(rows, items, context, resolved))
+
+        # Library titles and a known artist spelling need no MusicBrainz response.
+        if library_titles or artist_name:
+            progress()
+        await self._editions(pending, resolved, retry, progress)
+        return self._compose(rows, items, context, resolved)
+
+    def _compose(
+        self,
+        rows: list[Album],
+        items: list[Album],
+        context: _Discography,
+        resolved: dict[str, list[Release]],
+    ) -> list[Album]:
+        artist_id, mbid, artist_name, original, library_titles = context
 
         # Apple often supplies the artist as a text-only ItemMapping. Learn its
         # spelling from an exact solo credit, never from a guest appearance.
