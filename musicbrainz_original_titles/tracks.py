@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
 from collections import defaultdict
 from dataclasses import replace
@@ -13,14 +12,17 @@ from music_assistant.helpers.external_ids import is_valid_isrc
 from music_assistant_models.enums import ExternalID
 from music_assistant_models.media_items import Track, UniqueList
 
-from .lookups import LOOKUP_ERRORS, AlbumLinks, apple_item, one_id
+from .lookups import LOOKUP_ERRORS, AlbumLinks, apple_item, lookup_recordings, one_id
 from .matching import duration_matches, has_cjk, japanese_name
-from .remasters import position, remaster_title
+from .remasters import index_positions, remaster_titles
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from music_assistant.mass import MusicAssistant
-    from music_assistant.providers.musicbrainz.api_client import MusicBrainzAPIClient
     from music_assistant_models.media_items import Artist, ItemMapping
+
+    from .lookups import Client
 
 type Recording = dict[str, Any]
 
@@ -46,42 +48,53 @@ def linked_album(track: Track) -> str | None:
 
 
 async def missing_isrcs(
-    client: MusicBrainzAPIClient,
+    client: Client,
     missing: dict[str, list[int]],
     items: dict[int, Track],
-    resolved: dict[int, Recording],
+    remember: Callable[[int, Recording], None],
     album_links: AlbumLinks,
+    retry: set[str],
 ) -> None:
     """An official digital edition may already be linked before its ISRCs are entered."""
-    if not missing:
-        return
-    # Limit extra lookups for artist pages containing many separate singles.
-    album_ids = tuple(missing)[:8]
-    links = await album_links.get(album_ids)
-    if links is None:
-        return
-    for key, candidates in links.items():
-        if len(candidates) != 1:
+    editions: dict[str, list[int]] = defaultdict(list)
+    unlinked = {}
+    for batch in batched(missing, 10, strict=False):
+        try:
+            links = await album_links.get(batch)
+        except LOOKUP_ERRORS:
+            links = None
+        if links is None:
+            retry.update(items[i].item_id for key in batch for i in missing[key])
             continue
-        rid = next(iter(candidates))
-        release = await client.get_data(f"release/{rid}?inc=recordings+artist-credits+isrcs")
-        if not release or release.get("id") != rid or release.get("status") != "Official":
+        for key in batch:
+            candidates = links.get(key)
+            if not candidates:
+                unlinked.update((i, items[i]) for i in missing[key])
+            elif len(candidates) == 1:
+                editions[next(iter(candidates))].extend(missing[key])
+
+    for rid, indices in editions.items():
+        try:
+            release = await client.get_data(f"release/{rid}?inc=recordings+artist-credits+isrcs")
+        except LOOKUP_ERRORS:
+            release = None
+        if not release or release.get("id") != rid or not release.get("media"):
+            retry.update(items[i].item_id for i in indices)
             continue
-        for i in missing[key]:
+        if release.get("status") != "Official":
+            continue
+        positions = index_positions(release)
+        for i in indices:
             track = items[i]
-            hit = position(release, track).get("recording") or {}
+            row = positions.get((track.disc_number, track.track_number), {})
+            hit = row.get("recording") or {}
             if not hit.get("isrcs") and compatible(track, hit):
-                resolved[i] = hit
+                remember(i, hit)
 
     # Only for unlinked remasters. Never override an ambiguous link or a known ISRC.
-    for album_id in album_ids:
-        if album_id in links:
-            continue
-        for i in missing[album_id]:
-            track = items[i]
-            hit = await remaster_title(client, track)
-            if hit and compatible(track, hit):
-                resolved[i] = hit
+    for i, hit in (await remaster_titles(client, unlinked, retry)).items():
+        if compatible(items[i], hit):
+            remember(i, hit)
 
 
 def compatible(track: Track, hit: Recording) -> bool:
@@ -94,43 +107,53 @@ def compatible(track: Track, hit: Recording) -> bool:
 
 
 async def lookup_tracks(
-    client: MusicBrainzAPIClient,
+    client: Client,
     items: dict[int, Track],
     codes: dict[int, str],
     album_links: AlbumLinks,
+    retry: set[str] | None = None,
+    *,
+    on_match: Callable[[int, Recording], None] | None = None,
 ) -> dict[int, Recording]:
-    """Search in batches, then check exact ISRCs independently of search rank."""
+    """Fetch each code once but validate each track's duration and MBID independently."""
+    if retry is None:
+        retry = set()
     resolved: dict[int, Recording] = {}
+
+    def remember(i: int, hit: Recording) -> None:
+        resolved[i] = hit
+        if on_match:
+            on_match(i, hit)
+
     missing: dict[str, list[int]] = defaultdict(list)
-    try:
-        async with asyncio.timeout(13):
-            for batch in batched(sorted(set(codes.values())), 24, strict=False):
-                query = " OR ".join(f"isrc:{code}" for code in batch)
-                data = await client.get_data("recording", query=query, limit="100")
-                if not data or data.get("offset") != 0:
-                    continue
-                hits = data.get("recordings") or []
-                if data.get("count") != len(hits):
-                    continue  # An unseen recording could make a match ambiguous.
-                for i, code in codes.items():
-                    if code not in batch:
-                        continue
-                    track = items[i]
-                    exact = [r for r in hits if code in (r.get("isrcs") or [])]
-                    matches = [r for r in exact if compatible(track, r)]
-                    if len(matches) == 1:
-                        resolved[i] = matches[0]
-                    elif (
-                        not exact
-                        and code.startswith("JP")
-                        and track.disc_number
-                        and track.track_number
-                        and (album_id := linked_album(track))
-                    ):
-                        missing[album_id].append(i)
-            await missing_isrcs(client, missing, items, resolved, album_links)
-    except LOOKUP_ERRORS as error:
-        client.logger.debug("Partial MusicBrainz track lookup: %s", error)
+    by_code: dict[str, list[int]] = defaultdict(list)
+    for i, code in codes.items():
+        by_code[code].append(i)
+    for batch in batched(sorted(by_code), 24, strict=False):
+        try:
+            hits = await lookup_recordings(client, batch)
+        except LOOKUP_ERRORS:
+            hits = {}
+        for code in batch:
+            exact = hits.get(code)
+            if exact is None:
+                retry.update(items[i].item_id for i in by_code[code])
+                continue
+            for i in by_code[code]:
+                track = items[i]
+                matches = [r for r in exact if compatible(track, r)]
+                if len(matches) == 1:
+                    remember(i, matches[0])
+                elif (
+                    not exact
+                    and code.startswith("JP")
+                    and track.disc_number
+                    and track.track_number
+                    and (album_id := linked_album(track))
+                ):
+                    missing[album_id].append(i)
+    if missing:
+        await missing_isrcs(client, missing, items, remember, album_links, retry)
     return resolved
 
 
@@ -158,7 +181,13 @@ def display_artist(
 
 
 async def display_tracks(
-    mass: MusicAssistant, client: MusicBrainzAPIClient, rows: list[Track], album_links: AlbumLinks
+    mass: MusicAssistant,
+    client: Client,
+    rows: list[Track],
+    album_links: AlbumLinks,
+    *,
+    retry: set[str] | None = None,
+    publish: Callable[[Track, Track], None] | None = None,
 ) -> list[Track]:
     """Keep local rows intact and preserve order, guests, provider IDs and playback data."""
     items = {i: track for i, track in enumerate(rows) if apple_item(track, Track)}
@@ -182,24 +211,51 @@ async def display_tracks(
                 if mapping.provider_domain == "apple_music":
                     locals_by_id[mapping.item_id] = artist
 
-    codes = {
-        i: code
-        for i, track in items.items()
-        if track.duration and (code := one_id(track, ExternalID.ISRC)) and is_valid_isrc(code)
-    }
-    matches = await lookup_tracks(client, items, codes, album_links)
-    output = list(rows)
+    if retry is None:
+        retry = set()
+    codes = {}
     for i, track in items.items():
-        code = codes.get(i, "")
-        recording = matches.get(i, {})
-        jp = code.startswith("JP")
+        if has_cjk(track.name):
+            # A recording can only improve a solo credit without guessing guest order.
+            if len(track.artists) != 1:
+                continue
+            artist = track.artists[0]
+            local = display_artist(artist, locals_by_id.get(artist.item_id), {}, False)
+            if has_cjk(local.name) or artist.provider.partition("--")[0] != "apple_music":
+                continue
+        code = one_id(track, ExternalID.ISRC)
+        if track.duration and track.duration > 0 and code and is_valid_isrc(code):
+            codes[i] = code
+        else:
+            retry.add(track.item_id)
+    output = list(rows)
+
+    def format_row(i: int, recording: Recording) -> None:
+        track = items[i]
+        jp = codes.get(i, "").startswith("JP")
         title = japanese_name(recording.get("title") or "", jp)
         name = track.name if has_cjk(track.name) else title or track.name
         credits = recording.get("artist-credit") or []
         # Never zip independent credit lists. A collaboration may be ordered differently.
         solo = credits[0] if len(credits) == len(track.artists) == 1 else {}
-        artists = UniqueList(
-            display_artist(a, locals_by_id.get(a.item_id), solo, jp) for a in track.artists
-        )
-        output[i] = replace(track, name=name, artists=artists)
+        artists = None
+        for index, artist in enumerate(track.artists):
+            shown = display_artist(artist, locals_by_id.get(artist.item_id), solo, jp)
+            if shown is not artist:
+                if artists is None:
+                    artists = list(track.artists)
+                artists[index] = shown
+        if artists is not None:
+            output[i] = replace(track, name=name, artists=UniqueList(artists))
+        elif name != track.name:
+            output[i] = replace(track, name=name)
+        # Expose successful batches before slower edition lookups. The caller
+        # decides whether unresolved fields can be cached after all checks finish.
+        if publish and recording and output[i] is not track:
+            publish(track, output[i])
+
+    matches = await lookup_tracks(client, items, codes, album_links, retry, on_match=format_row)
+    for i in items:
+        if i not in matches:
+            format_row(i, {})
     return output

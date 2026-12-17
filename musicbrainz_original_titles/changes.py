@@ -93,6 +93,14 @@ class LibraryChanges:
         self.triggers.clear()
         await self.db.execute(f"DROP TABLE IF EXISTS temp.{self.table}")
 
+    async def include_pending(self, changes: Changes) -> None:
+        """Refresh startup labels without consuming edits made while scanning."""
+        rows = await self.db.get_rows_from_query(
+            f"SELECT kind, item_id FROM temp.{self.table}", limit=0
+        )
+        for row in rows:
+            changes[MediaType(row["kind"])].add(row["item_id"])
+
     async def take(self, known: dict[Key, str]) -> Changes:
         """Consume one batch atomically. Later writes belong to the next batch."""
         changes: Changes = {kind: set() for kind in KINDS}
@@ -120,7 +128,7 @@ class LibraryChanges:
         return changes
 
 
-async def evidence(db: DatabaseConnection, kind: MediaType, ids: set[int]):
+async def isrc_samples(db: DatabaseConnection, kind: MediaType, ids: set[int]):
     """Read JP recording evidence for affected parents without loading other track objects."""
     if kind == MediaType.ARTIST:
         table, parent = "track_artists", "artist_id"

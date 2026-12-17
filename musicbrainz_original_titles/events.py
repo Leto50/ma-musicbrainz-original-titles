@@ -11,6 +11,8 @@ from music_assistant.models.player import Player as LivePlayer
 from music_assistant_models.enums import EventType
 from music_assistant_models.event import MassEvent
 
+from .work import signature
+
 if TYPE_CHECKING:
     from .catalog import CatalogDisplay
     from .presentation import Pending
@@ -29,6 +31,7 @@ class LiveDisplay:
         self.server = view.mass.webserver
         self.original = self.server.register_websocket_client
         self.tasks: dict[tuple, asyncio.Task] = {}
+        self.latest: dict[tuple, tuple] = {}
 
     def install(self) -> None:
         @wraps(self.original)
@@ -72,31 +75,46 @@ class LiveDisplay:
         # Send playback changes immediately. Only the most recent event for each
         # client and player may be refreshed after a cold MusicBrainz lookup.
         slot = (client, message.event, message.object_id)
-        if previous := self.tasks.pop(slot, None):
-            previous.cancel()
-        if not pending:
-            return
         user = client._authenticated_user
+        key = signature(pending)
+        previous = self.latest.get(slot)
+        if previous and previous[0] == key and previous[1] is user:
+            self.latest[slot] = key, user, message
+            return
+        if task := self.tasks.pop(slot, None):
+            task.cancel()
+            self.latest.pop(slot, None)
+        if not pending or user is None:
+            return
+        self.latest[slot] = key, user, message
+        jobs = self.view.work.submit(pending, live=True)
 
         async def refresh():
             try:
-                data = await self.view.resolve(message.data, pending)
+                if not jobs:
+                    return
+                await asyncio.wait(jobs)
+                if self.tasks.get(slot) is not asyncio.current_task():
+                    return
+                current = self.latest[slot][2]
                 if (
-                    self.tasks.get(slot) is asyncio.current_task()
-                    and data is not message.data
-                    and client in self.server.clients
+                    client in self.server.clients
                     and client._authenticated_user is user
-                    and user is not None
                     and (
                         not user.player_filter
-                        or message.object_id in user.player_filter
-                        or message.object_id == client._sendspin_player_id
+                        or current.object_id in user.player_filter
+                        or current.object_id == client._sendspin_player_id
                     )
                 ):
-                    send(replace(message, data=data))
+                    data = self.view.names.render(current.data)
+                    if data is not current.data:
+                        send(replace(current, data=data))
+            except Exception:
+                self.view.logger.warning("Unable to refresh media event", exc_info=True)
             finally:
                 if self.tasks.get(slot) is asyncio.current_task():
                     del self.tasks[slot]
+                    del self.latest[slot]
 
         self.tasks[slot] = asyncio.create_task(refresh())
 
@@ -110,3 +128,4 @@ class LiveDisplay:
         for task in self.tasks.values():
             task.cancel()
         self.tasks.clear()
+        self.latest.clear()
