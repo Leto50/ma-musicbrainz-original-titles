@@ -11,8 +11,9 @@ from music_assistant.providers.musicbrainz_original_titles.presentation import m
 from music_assistant.providers.musicbrainz_original_titles.work import MAX_JOBS, WORKERS
 from music_assistant_models.enums import EventType
 from music_assistant_models.event import MassEvent
-from music_assistant_models.media_items import ItemMapping
-from test_tracks import recording, results, track
+from music_assistant_models.enums import ExternalID
+from music_assistant_models.media_items import Album, Artist, ItemMapping, UniqueList
+from test_tracks import artist, mapping, recording, results, track
 from test_views import Socket, queue
 
 
@@ -61,6 +62,49 @@ class WorkTests(unittest.IsolatedAsyncioTestCase):
         await self.idle()
         self.assertEqual((await self.view.format(row)).name, "夜明け")
         self.client.get_data.assert_awaited_once()
+
+    async def test_reads_never_wait_again_for_a_lookup_already_in_flight(self):
+        row = track()
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        self.assertIs(await self.view.format(row), row)
+        self.assertGreaterEqual(loop.time() - start, 0.09)
+        start = loop.time()
+        for _ in range(5):
+            self.assertIs(await self.view.format(row), row)
+        self.assertLess(loop.time() - start, 0.05)
+        self.release.set()
+        await self.idle()
+        self.assertEqual((await self.view.format(row)).name, "夜明け")
+        self.client.get_data.assert_awaited_once()
+
+    async def test_slow_editions_never_hide_labels_known_without_musicbrainz(self):
+        albums = [
+            Album(
+                provider="apple_music",
+                item_id=str(key),
+                name=f"Album {key}",
+                provider_mappings={mapping(str(key))},
+                artists=UniqueList([artist("77", "Anri")]),
+                external_ids={(ExternalID.BARCODE, f"49880024{key:05d}")},
+            )
+            for key in range(1, 4)
+        ]
+        local = Artist(
+            name="杏里", sort_name="Anri", item_id="5", provider="library", provider_mappings=set()
+        )
+        self.mass.music.artists.get_library_item_by_prov_id = AsyncMock(return_value=local)
+        self.mass.music.artists.get_library_artist_albums = AsyncMock(return_value=[])
+        self.assertIs(await self.view.format(albums, "77", budget=0), albums)
+        await asyncio.wait_for(self.started.wait(), 1)
+        # The edition lookup is still running, and may outlast the job.
+        shown = await self.view.format(albums, "77", budget=0)
+        self.assertEqual([a.artists[0].name for a in shown], ["杏里"] * 3)
+        self.assertEqual([a.name for a in shown], [a.name for a in albums])
+        self.assertTrue(self.view.work.jobs)
+        self.view.uninstall()
+        # Cancelling the lookup must not turn the unchanged titles into misses.
+        self.assertFalse(any(self.view.names.known(("apple_music", a.media_type, a.item_id), full=True) for a in albums))
 
     async def test_large_page_has_one_budget_and_preserves_every_row(self):
         rows = [track(str(index)) for index in range(1, 501)]

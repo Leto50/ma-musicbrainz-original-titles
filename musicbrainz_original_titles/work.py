@@ -42,8 +42,14 @@ class DisplayWork:
         self.closed = False
 
     def submit(
-        self, pending: Pending, artist_id: str | None = None, *, live: bool = False
+        self,
+        pending: Pending,
+        artist_id: str | None = None,
+        *,
+        live: bool = False,
+        created: set[asyncio.Future] | None = None,
     ) -> set[asyncio.Future]:
+        """Return every job covering these rows. Collect only new ones in ``created``."""
         if self.closed:
             return set()
         results = set()
@@ -60,6 +66,8 @@ class DisplayWork:
                 queue[key] = rows, artist_id
                 self.stats["batches"] += 1
                 self.stats["peak"] = max(self.stats["peak"], len(self.jobs))
+                if created is not None:
+                    created.add(self.jobs[key])
             else:
                 # A later read can retry. Never manufacture a cached miss here.
                 self.stats["deferred"] += 1
