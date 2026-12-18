@@ -5,18 +5,17 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from collections import defaultdict
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 from itertools import batched
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
-from music_assistant.helpers import throttle_retry
 from music_assistant.helpers.external_ids import is_valid_barcode, is_valid_isrc
 from music_assistant.models.plugin import PluginProvider
 from music_assistant.providers.musicbrainz.api_client import MusicBrainzAPIClient
 from music_assistant.providers.musicbrainz.provider import MusicbrainzProvider
 from music_assistant_models.enums import EventType, ExternalID, MediaType
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import InvalidDataError, MediaNotFoundError
 from music_assistant_models.media_items import Album, Artist, Track
 
 from .catalog import CatalogDisplay
@@ -30,6 +29,7 @@ from .lookups import (
     lookup_recordings,
     lookup_releases,
     one_id,
+    request_priority,
 )
 from .matching import (
     album_title,
@@ -194,12 +194,7 @@ class MusicBrainzOriginalTitles(PluginProvider):
         deadline = self._next_full
         self._next_full = 0
         incomplete = _incomplete(self)
-        # Request priority was added in Music Assistant 2.11.
-        with (
-            throttle_retry.request_priority(throttle_retry.RequestPriority.LOW)
-            if hasattr(throttle_retry, "request_priority")
-            else nullcontext()
-        ):
+        with request_priority("LOW"):
             await self._scan(provider, changes)
         if self._catalog:
             if startup and self._journal and refresh is not None:
@@ -279,6 +274,9 @@ class MusicBrainzOriginalTitles(PluginProvider):
                     )
                 except LOOKUP_ERRORS as error:
                     self.logger.debug("Artist credit lookup skipped: %s", error)
+                    if not isinstance(error, InvalidDataError):
+                        # This lookup bypasses the evidence client's own count.
+                        self.client.incomplete += 1
                     continue
                 if name:
                     names[artist.item_id] = name

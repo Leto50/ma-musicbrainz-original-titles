@@ -3,17 +3,20 @@
 import tempfile
 import unittest
 from collections import Counter
+from time import monotonic
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from music_assistant.controllers.music.controller import MusicController
 from music_assistant.helpers import throttle_retry
 from music_assistant.mass import MusicAssistant
+from music_assistant.providers import musicbrainz_original_titles as plugin_module
 from music_assistant.providers.musicbrainz_original_titles import MusicBrainzOriginalTitles
 from music_assistant.providers.musicbrainz_original_titles.changes import LibraryChanges
 from music_assistant.providers.musicbrainz_original_titles.evidence import EvidenceClient
 from music_assistant.providers.musicbrainz_original_titles.presentation import DisplayNames
 from music_assistant_models.enums import ExternalID, MediaType
+from music_assistant_models.errors import InvalidDataError
 
 
 class ScanTests(unittest.IsolatedAsyncioTestCase):
@@ -159,3 +162,56 @@ class ScanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin.mass.signal_event.call_count, 1)
         self.assertNotIn(("apple_music", MediaType.TRACK, "101"), self.names.library)
         self.assertEqual(self.names.library["apple_music", MediaType.TRACK, "125"], "夜明け")
+
+    async def test_failed_edition_detail_is_reconciled_soon(self):
+        """Only the single-edition request fails. Both batched searches succeed."""
+        await self.add(MediaType.TRACK, 1)
+        await self.add(MediaType.ALBUM, 1)
+        await self.db.execute_write(
+            "INSERT INTO album_tracks (track_id,album_id,disc_number,track_number) VALUES (1,1,1,1)"
+        )
+        await self.start_index()
+        details = []
+
+        async def fetch(endpoint, **kwargs):
+            if endpoint.startswith("release/"):
+                details.append(endpoint)
+                raise TimeoutError
+            data = await self.fetch(endpoint, **kwargs)
+            if endpoint == "recording":
+                # Two recordings share the ISRC: only the edition can tell them apart.
+                data["recordings"].append(data["recordings"][0] | {"id": "other"})
+                data["count"] = 2
+            return data
+
+        self.plugin.client.client.get_data = fetch
+        await self.plugin._sync(None)
+        self.assertEqual(len(details), 1)
+        self.assertNotIn(("apple_music", MediaType.TRACK, "101"), self.names.library)
+        self.assertLess(self.plugin._next_full - monotonic(), 1000)
+
+    async def test_failed_artist_detail_is_reconciled_soon_but_not_an_invalid_one(self):
+        for error, soon in ((TimeoutError(), True), (InvalidDataError("unknown"), False)):
+            with self.subTest(error=type(error).__name__):
+                artist = SimpleNamespace(item_id="1")
+                self.plugin._journal = None
+                self.plugin._next_full = 0
+                self.plugin._artist_from_tracks = AsyncMock(side_effect=error)
+                self.plugin._artist_names = AsyncMock(return_value=({}, {"1"}))
+
+                async def items(kind, changes, artist=artist):
+                    if kind == MediaType.ARTIST:
+                        yield artist
+
+                async def samples(*args):
+                    for i in (1, 2):
+                        yield "1", f"JPABC{i:07d}", 200
+
+                self.plugin._items = items
+                with (
+                    patch.object(plugin_module, "eligible", return_value=True),
+                    patch.object(plugin_module, "isrc_samples", samples),
+                ):
+                    await self.plugin._sync(None)
+                self.plugin._artist_from_tracks.assert_awaited_once()
+                self.assertEqual(self.plugin._next_full - monotonic() < 1000, soon)

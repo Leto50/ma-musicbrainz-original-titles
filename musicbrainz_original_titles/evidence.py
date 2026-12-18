@@ -116,12 +116,14 @@ class EvidenceClient:
         key = ("detail", repr((endpoint, sorted(params.items()))))
         if self._cooling(key):
             self.stats["cooldown"] += 1
+            self.incomplete += 1
             raise TimeoutError("MusicBrainz lookup cooling down")
         try:
             result = await self.client.get_data(endpoint, **params)
         except Exception as error:
             self._failed(key, error)
             self.stats["failures"] += 1
+            self.incomplete += 1
             raise
         self._failures.pop(key, None)
         return result
