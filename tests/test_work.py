@@ -6,6 +6,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from music_assistant.helpers import throttle_retry
 from music_assistant.providers.musicbrainz_original_titles.catalog import CatalogDisplay
 from music_assistant.providers.musicbrainz_original_titles.presentation import media_key
 from music_assistant.providers.musicbrainz_original_titles.work import MAX_JOBS, WORKERS
@@ -209,3 +210,24 @@ class WorkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(shown.artist_str, "テスト")
         self.assertFalse(self.view.work.jobs)
         self.client.get_data.assert_not_awaited()
+
+    @unittest.skipUnless(hasattr(throttle_retry, "RequestPriority"), "Needs MA 2.11")
+    async def test_jobs_use_their_own_priority_not_the_callers(self):
+        priority = throttle_retry.RequestPriority
+        for live, caller, expected in (
+            (True, priority.LOW, priority.HIGH),
+            (False, priority.LOW, priority.NORMAL),
+        ):
+            with self.subTest(live=live):
+                seen = []
+
+                async def prepare(rows, artist_id, seen=seen):
+                    seen.append(throttle_retry.current_priority())
+
+                self.view.prepare = prepare
+                row = track()
+                with throttle_retry.request_priority(caller):
+                    jobs = self.view.work.submit({media_key(row): row}, live=live)
+                    self.assertEqual(throttle_retry.current_priority(), caller)
+                await asyncio.wait(jobs)
+                self.assertEqual(seen, [expected])

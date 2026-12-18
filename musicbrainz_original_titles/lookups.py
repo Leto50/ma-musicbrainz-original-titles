@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any
 from urllib.parse import urlencode
 
 from aiohttp import ClientError, ClientResponseError
+from music_assistant.helpers import throttle_retry
 from music_assistant.helpers.external_ids import external_id_lookup_values, normalize_external_id
 from music_assistant.providers.musicbrainz.api_client import MusicBrainzAPIClient
 from music_assistant_models.enums import ExternalID
@@ -20,6 +22,13 @@ from .matching import resource_relations
 type Item = Artist | Album | Track
 type Release = dict[str, Any]
 LOOKUP_ERRORS = (ClientError, MusicAssistantError, TimeoutError, ValueError)
+
+
+def request_priority(name: str) -> AbstractContextManager[None]:
+    """Set MA's throttler priority. Music Assistant 2.10 has no priorities."""
+    if not hasattr(throttle_retry, "request_priority"):
+        return nullcontext()
+    return throttle_retry.request_priority(throttle_retry.RequestPriority[name])
 
 
 def apple_item(item: Any, kind: type[Album] | type[Track] | type[Artist]) -> bool:

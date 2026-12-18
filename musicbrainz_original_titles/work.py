@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from music_assistant_models.media_items import ItemMapping, Track
 
-from .lookups import LOOKUP_ERRORS
+from .lookups import LOOKUP_ERRORS, request_priority
 
 if TYPE_CHECKING:
     from .catalog import CatalogDisplay
@@ -80,10 +80,14 @@ class DisplayWork:
         while self.playback or self.waiting:
             if len(self.workers) >= WORKERS + bool(self.playback):
                 return
+            priority = "HIGH" if self.playback else "NORMAL"
             queue = self.playback or self.waiting
             key = next(iter(queue))
             rows, artist_id = queue.pop(key)
-            task = asyncio.create_task(self._run(key, rows, artist_id))
+            # A job can start from another reader's or a background sync's
+            # context. Never inherit the priority that happens to be set there.
+            with request_priority(priority):
+                task = asyncio.create_task(self._run(key, rows, artist_id))
             self.workers.add(task)
             task.add_done_callback(self._finished)
 
