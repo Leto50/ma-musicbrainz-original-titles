@@ -217,7 +217,11 @@ async def apple_relations(
         }
         entity = "artist" if kind == "artist" else "release"
         endpoint = "url?" + urlencode({"resource": list(requested)}, doseq=True)
-        result = await raw.get_data(endpoint, inc=entity + "-rels")
+        # MA keeps get_data answers for 30 days, including "no link". Read
+        # uncached (MA 2.11+) so that a link added on MusicBrainz shows up once
+        # the evidence entry expires: one hour for a miss.
+        fetch_uncached = getattr(raw, "fetch_data", None) or raw.get_data
+        result = await fetch_uncached(endpoint, inc=entity + "-rels")
         if result is None:
             # MA returns None for a 404: MusicBrainz knows none of these URLs.
             return {key: {} for key in ids}
