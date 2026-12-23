@@ -205,3 +205,27 @@ class EvidenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.client._values), 2)
             await lookup_recordings(self.new_client(), ("JPABC2400004", "JPABC2400003"))
             self.assertEqual(self.raw.get_data.await_count, 5)
+
+    async def test_new_musicbrainz_link_is_seen_after_a_miss_expires(self):
+        """MA's month-long get_data cache must not hide a link added on MusicBrainz."""
+        link = {
+            "urls": [
+                {
+                    "resource": "https://music.apple.com/jp/artist/1",
+                    "relations": [
+                        {"type": "streaming", "artist": {"id": "ab", "name": "鞘師里保"}}
+                    ],
+                }
+            ]
+        }
+        self.raw.fetch_data = AsyncMock(side_effect=[{"urls": []}, link])
+        now = evidence.time()
+        self.assertEqual(await apple_relations(self.client, ("1",), "artist"), {"1": {}})
+        with patch.object(evidence, "time", return_value=now + evidence._NEGATIVE_TTL - 1):
+            self.assertEqual(await apple_relations(self.client, ("1",), "artist"), {"1": {}})
+        with patch.object(evidence, "time", return_value=now + evidence._NEGATIVE_TTL + 1):
+            found = await apple_relations(self.client, ("1",), "artist")
+        self.assertEqual(found["1"]["ab"]["name"], "鞘師里保")
+        self.assertEqual(self.raw.fetch_data.await_count, 2)
+        self.raw.get_data.assert_not_awaited()
+
