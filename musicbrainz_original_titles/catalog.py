@@ -8,7 +8,7 @@ import re
 from collections import defaultdict
 from collections.abc import Callable, Iterator, MutableMapping
 from dataclasses import replace
-from functools import wraps
+from functools import partial, wraps
 from itertools import batched
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -36,6 +36,7 @@ from .lookups import (
 )
 from .matching import album_title, has_cjk, japanese_name
 from .presentation import APPLE, DisplayNames, Pending, media_key
+from .releases import AlbumReloads, unreleased
 from .tracks import display_tracks
 from .work import PAGE_SIZE, DisplayWork
 
@@ -144,6 +145,7 @@ class CatalogDisplay:
         self.logger = logger
         self.names = DisplayNames(mass)
         self.work = DisplayWork(self)
+        self.reloads = AlbumReloads(mass, logger)
         self.live: LiveDisplay | None = None
         self._commands: DisplayCommands | None = None
 
@@ -160,6 +162,7 @@ class CatalogDisplay:
 
     def uninstall(self) -> None:
         self.work.close()
+        self.reloads.close()
         if self.live:
             self.live.uninstall()
             self.live = None
@@ -195,11 +198,14 @@ class CatalogDisplay:
 
             return stream
 
+        async def read(*args: Any, **kwargs: Any) -> Any:
+            result = handler.target(*args, **kwargs)
+            return await result if inspect.isawaitable(result) else result
+
         @wraps(handler.target)
         async def display(*args: Any, **kwargs: Any) -> Any:
-            result = handler.target(*args, **kwargs)
-            if inspect.isawaitable(result):
-                result = await result
+            loaded = self.reloads.loaded
+            result = await read(*args, **kwargs)
             artist_id = None
             # A discography can carry only a text credit. A request to the artist
             # controller can supply the missing Apple artist ID for those albums.
@@ -215,7 +221,20 @@ class CatalogDisplay:
                 if isinstance(provider, str) and provider.partition("--")[0] == APPLE:
                     if isinstance(request_id := params.get("item_id"), str):
                         artist_id = request_id
-            return await self.format(result, artist_id)
+            budget = DISPLAY_WAIT
+            if (
+                owner is not None
+                and owner is self.mass.music.albums
+                and isinstance(result, (list, tuple))
+                and any(map(unreleased, result))
+            ):
+                # Look up the names meanwhile: a reload does not change the track IDs.
+                result, _ = await asyncio.gather(
+                    self.reloads.reload(result, partial(read, *args, **kwargs), loaded),
+                    self.format(result),
+                )
+                budget = 0
+            return await self.format(result, artist_id, budget=budget)
 
         return display
 

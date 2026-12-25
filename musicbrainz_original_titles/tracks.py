@@ -98,10 +98,11 @@ async def missing_isrcs(
 
 
 def compatible(track: Track, hit: Recording) -> bool:
+    """Apple Music has no duration before a release. Its ISRC must then be unique."""
     return bool(
         hit.get("id")
         and not hit.get("video")
-        and duration_matches(track.duration, hit.get("length"))
+        and (not track.duration or duration_matches(track.duration, hit.get("length")))
         and (not track.mbid or track.mbid == hit["id"])
     )
 
@@ -146,6 +147,7 @@ async def lookup_tracks(
                     remember(i, matches[0])
                 elif (
                     not exact
+                    and track.duration
                     and code.startswith("JP")
                     and track.disc_number
                     and track.track_number
@@ -224,9 +226,10 @@ async def display_tracks(
             if has_cjk(local.name) or artist.provider.partition("--")[0] != "apple_music":
                 continue
         code = one_id(track, ExternalID.ISRC)
-        if track.duration and track.duration > 0 and code and is_valid_isrc(code):
+        if code and is_valid_isrc(code):
             codes[i] = code
-        else:
+        if i not in codes or not track.duration:
+            # The missing field can still arrive. Never record a confirmed miss.
             retry.add(track.item_id)
     output = list(rows)
 

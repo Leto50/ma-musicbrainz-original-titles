@@ -85,7 +85,7 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         )
         self.mass = SimpleNamespace(
             command_handlers={LIST: self.original},
-            music=SimpleNamespace(artists=artists),
+            music=SimpleNamespace(artists=artists, albums=SimpleNamespace()),
         )
         self.client = SimpleNamespace(
             get_data=AsyncMock(
