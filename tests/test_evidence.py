@@ -229,3 +229,28 @@ class EvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.raw.fetch_data.await_count, 2)
         self.raw.get_data.assert_not_awaited()
 
+    async def test_new_musicbrainz_data_is_seen_after_a_miss_expires(self):
+        """A recording or release added after the first look must not wait 30 days either."""
+        barcode = "00602475356509"
+        for lookup, key, empty, answer, title in (
+            (lookup_recordings, CODE, results(), results(recording()), "夜明け"),
+            (
+                lookup_releases,
+                barcode,
+                {"offset": 0, "count": 0, "releases": []},
+                {"offset": 0, "count": 1, "releases": [release()]},
+                release()["title"],
+            ),
+        ):
+            with self.subTest(lookup=lookup.__name__):
+                self.raw.fetch_data = AsyncMock(side_effect=[empty, answer])
+                client = self.new_client()
+                now = evidence.time()
+                self.assertEqual(await lookup(client, (key,)), {key: []})
+                with patch.object(evidence, "time", return_value=now + evidence._NEGATIVE_TTL - 1):
+                    self.assertEqual(await lookup(client, (key,)), {key: []})
+                self.raw.fetch_data.assert_awaited_once()
+                with patch.object(evidence, "time", return_value=now + evidence._NEGATIVE_TTL + 1):
+                    found = await lookup(client, (key,))
+                self.assertEqual([row["title"] for row in found[key]], [title])
+        self.raw.get_data.assert_not_awaited()

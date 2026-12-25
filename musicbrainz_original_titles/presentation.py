@@ -229,9 +229,11 @@ class DisplayNames:
         expires = old.expires if old else 0
         labels = dict(old.credits) if old else {}
         if name and has_cjk(name):
+            # A lookup for a missing credit starts from the known title. Getting that
+            # title back confirms nothing, so it still has to expire.
             if name != title:
                 self.revision += 1
-            title, expires = name, now + 3600
+                title, expires = name, now + 3600
         elif not title and verified:
             expires = now + (30 if compact else 600)
         elif old:

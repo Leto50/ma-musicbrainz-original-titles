@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import AbstractContextManager, nullcontext
 from typing import Any
 from urllib.parse import urlencode
@@ -51,6 +51,15 @@ type Client = MusicBrainzAPIClient | EvidenceClient
 SEARCH_BUDGET = 12
 
 
+def uncached(client: MusicBrainzAPIClient) -> Callable[..., Awaitable[Any]]:
+    """Let EvidenceClient alone decide how long an answer is good for.
+
+    MA keeps get_data answers for 30 days, even an empty one. Data added to
+    MusicBrainz after a first look would stay hidden. MA 2.10 has no other read.
+    """
+    return getattr(client, "fetch_data", None) or client.get_data
+
+
 async def _search(
     client: MusicBrainzAPIClient,
     entity: str,
@@ -69,7 +78,7 @@ async def _search(
     budget[0] -= 1
     query = " OR ".join(f"{field}:{term}" for term in terms)
     try:
-        result = await client.get_data(entity, query=query, limit="100")
+        result = await uncached(client)(entity, query=query, limit="100")
     except ClientResponseError as error:
         if error.status not in (413, 414):
             raise
@@ -217,11 +226,7 @@ async def apple_relations(
         }
         entity = "artist" if kind == "artist" else "release"
         endpoint = "url?" + urlencode({"resource": list(requested)}, doseq=True)
-        # MA keeps get_data answers for 30 days, including "no link". Read
-        # uncached (MA 2.11+) so that a link added on MusicBrainz shows up once
-        # the evidence entry expires: one hour for a miss.
-        fetch_uncached = getattr(raw, "fetch_data", None) or raw.get_data
-        result = await fetch_uncached(endpoint, inc=entity + "-rels")
+        result = await uncached(raw)(endpoint, inc=entity + "-rels")
         if result is None:
             # MA returns None for a 404: MusicBrainz knows none of these URLs.
             return {key: {} for key in ids}

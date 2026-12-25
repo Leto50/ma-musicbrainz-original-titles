@@ -170,10 +170,15 @@ class WorkTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bad_input_and_timeouts_do_not_poison_next_read(self):
         row = track()
-        for incomplete in [replace(row, duration=0), replace(row, external_ids=set())]:
-            await self.view.format(incomplete)
-            self.assertFalse(self.view.names.known(media_key(row)))
+        await self.view.format(replace(row, external_ids=set()))
+        self.assertFalse(self.view.names.known(media_key(row)))
         self.client.get_data.assert_not_awaited()
+        # MusicBrainz can list the recording only after the release.
+        self.client.get_data.side_effect = None
+        self.client.get_data.return_value = results()
+        await self.view.format(replace(row, duration=0))
+        self.client.get_data.assert_awaited_once()
+        self.assertFalse(self.view.names.known(media_key(row)))
         self.client.get_data.side_effect = TimeoutError()
         await self.view.format(row)
         self.assertFalse(self.view.names.known(media_key(row)))

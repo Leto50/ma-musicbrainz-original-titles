@@ -97,7 +97,7 @@ class TrackBatchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_incomplete_and_localized_tracks_do_not_trigger_requests(self):
         rows = [
-            replace(track("1"), duration=0),
+            replace(track("1"), external_ids=set(), duration=0),
             replace(track("2"), external_ids=set()),
             replace(track("3"), name="夜明け", artists=UniqueList([artist(name="さくら")])),
             replace(track("4"), name="夜明け"),
@@ -110,6 +110,27 @@ class TrackBatchTests(unittest.IsolatedAsyncioTestCase):
         self.client.get_data.assert_not_awaited()
         self.assertIs(shown[2], rows[2])
         self.assertEqual(shown[3].artist_str, "テスト")
+
+    async def test_unreleased_track_needs_a_single_recording_for_its_isrc(self):
+        row = replace(linked(1, 12), duration=0)
+        hit = recording("JPABC0000001")
+        for hits, name in (
+            ([hit], "夜明け"),
+            ([hit, dict(hit, id="other")], "Dawn"),
+            ([hit, dict(hit, id="clip", video=True)], "夜明け"),
+            ([dict(hit, video=True)], "Dawn"),
+            ([], "Dawn"),
+        ):
+            with self.subTest(hits=len(hits), name=name):
+                self.retry.clear()
+                self.client.get_data.reset_mock()
+                self.client.get_data.return_value = results(*hits)
+                (shown,) = await self.show([row])
+                self.assertEqual((shown.name, shown.duration), (name, 0))
+                # An edition's track position alone is not enough without a duration.
+                self.client.get_data.assert_awaited_once()
+                # The duration comes with the release. This is never a confirmed miss.
+                self.assertEqual(self.retry, {"1"})
 
     async def test_existing_title_does_not_hide_unresolved_solo_credit(self):
         self.client.get_data.return_value = results(recording())
